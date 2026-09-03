@@ -64,6 +64,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   gitlab: {
     testToken: (serverUrl, token) => ipcRenderer.invoke('gitlab-test-token', serverUrl, token),
     getProjectId: (serverUrl, token, projectPath) => ipcRenderer.invoke('gitlab-get-project-id', serverUrl, token, projectPath),
+    getMergeRequests: (serverUrl, token, projectId, sourceBranch, targetBranch) =>
+      ipcRenderer.invoke('gitlab-get-merge-requests', serverUrl, token, projectId, sourceBranch, targetBranch),
     createMergeRequest: (serverUrl, token, projectId, sourceBranch, targetBranch, title, description, removeSourceBranch = true) =>
       ipcRenderer.invoke('gitlab-create-merge-request', serverUrl, token, projectId, sourceBranch, targetBranch, title, description, removeSourceBranch)
   },

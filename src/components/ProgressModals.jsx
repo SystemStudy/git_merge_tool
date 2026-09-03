@@ -180,7 +180,9 @@ export function MergeResultModal({ mergeResultModal, setMergeResultModal, select
                         <strong>创建分支:</strong> {result.mergeBranch}
                       </div>
                       <div style={{ marginTop: '8px' }}>
-                        <Tag color="green">成功</Tag>
+                        <Tag color={result.existingMr ? 'blue' : 'green'}>
+                          {result.existingMr ? '已存在合并请求' : '成功'}
+                        </Tag>
                       </div>
                     </Card>
                   ))}
@@ -236,8 +238,8 @@ export function MergeResultModal({ mergeResultModal, setMergeResultModal, select
                               </div>
                             )}
                             <div style={{ marginTop: '8px' }}>
-                              <Tag color={result.success ? 'green' : 'red'}>
-                                {result.success ? '成功' : '失败'}
+                              <Tag color={result.existingMr ? 'blue' : (result.success ? 'green' : 'red')}>
+                                {result.existingMr ? '已存在合并请求' : (result.success ? '成功' : '失败')}
                               </Tag>
                             </div>
                           </Card>

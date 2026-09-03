@@ -1,6 +1,6 @@
 import { useCallback } from 'react';
 import { message } from 'antd';
-import { validateCustomBranches as validateCustomBranchesUtil } from '../utils/workspaceHelpers';
+import { validateCustomBranches as validateCustomBranchesUtil, sortCommitsByDateAsc } from '../utils/workspaceHelpers';
 
 export function useDetectOperations({
   selectedCommits,
@@ -65,7 +65,8 @@ export function useDetectOperations({
       status: '正在准备检测冲突...'
     });
 
-    const commitsToCherryPick = [...selectedCommits];
+    // 按提交时间升序排序，保证从最早的提交开始遴选（界面列表是倒序，勾选顺序可能逆序）
+    const commitsToCherryPick = sortCommitsByDateAsc([...selectedCommits], findCommitByHash);
     const results = [];
     const originalBranch = currentBranch;
     const username = currentUser.name || 'unknown';

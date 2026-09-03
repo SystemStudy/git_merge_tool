@@ -41,6 +41,31 @@ module.exports = function registerGitLabHandlers(ipcMain) {
     }
   });
 
+  ipcMain.handle('gitlab-get-merge-requests', async (event, serverUrl, token, projectId, sourceBranch, targetBranch) => {
+    try {
+      // 查询该源分支（+目标分支）当前处于打开状态(opened)的合并请求。
+      // GitLab 限制同一 source_branch+target_branch 仅允许一个 opened MR，
+      // 因此存在 opened MR 即意味着再次创建会失败，需要复用而跳过创建。
+      // scope=all 避免默认 created_by_me 范围漏掉其他人创建的 MR。
+      const params = { state: 'opened', scope: 'all' };
+      if (sourceBranch) params.source_branch = sourceBranch;
+      if (targetBranch) params.target_branch = targetBranch;
+      const response = await axios.get(
+        `${serverUrl}/api/v4/projects/${projectId}/merge_requests`,
+        {
+          headers: { 'PRIVATE-TOKEN': token },
+          params,
+          timeout: 30000
+        }
+      );
+      console.debug(`[gitlab-get-merge-requests] 查询到 ${response.data.length} 个已存在的打开状态合并请求: source=${sourceBranch} target=${targetBranch}`);
+      return { success: true, mergeRequests: response.data };
+    } catch (error) {
+      console.error('[gitlab-get-merge-requests] 错误:', error.response?.data || error.message);
+      return { success: false, error: error.response?.data?.message || error.message };
+    }
+  });
+
   ipcMain.handle('gitlab-create-merge-request', async (event, serverUrl, token, projectId, sourceBranch, targetBranch, title, description, removeSourceBranch = true) => {
     try {
       // projectId 可以是数字 ID 或 URL 编码的项目路径

@@ -12,6 +12,34 @@ export const generateRandomBranchSuffix = (length = 8) => {
   return result;
 };
 
+/**
+ * 将 commit hash 列表按提交时间升序排序（最早的在前）。
+ * 批量 cherry-pick 必须从最早提交开始顺序应用：界面提交列表是倒序（最新在前），
+ * 用户从上往下勾选时数组是越选越旧的逆序，直接应用会导致最新提交先被遴选，
+ * 依赖旧提交的变更时可能产生错误结果或冲突。
+ * 无法通过 findCommitByHash 找到或解析不出时间的 hash 保持原顺序附加在末尾，不丢失。
+ * @param {string[]} hashes - commit hash 列表（如 selectedCommits）
+ * @param {(hash: string) => {date?: string} | undefined} findCommitByHash - 提交查找函数
+ * @returns {string[]} 按提交时间升序排序后的 hash 列表
+ */
+export const sortCommitsByDateAsc = (hashes, findCommitByHash) => {
+  const sortable = [];
+  const fallback = [];
+  for (const hash of hashes) {
+    const commit = findCommitByHash(hash);
+    const time = commit?.date ? new Date(commit.date).getTime() : NaN;
+    if (Number.isFinite(time)) {
+      sortable.push({ hash, time });
+    } else {
+      // 找不到提交对象或时间解析失败，交给 fallback 保持原相对顺序
+      fallback.push(hash);
+    }
+  }
+  // Array.prototype.sort 是稳定排序，时间相同的提交保持原相对顺序
+  sortable.sort((a, b) => a.time - b.time);
+  return [...sortable.map((item) => item.hash), ...fallback];
+};
+
 // 跳过/终止对话框（cherry-pick 失败时使用）
 export const showSkipAbortDialog = async (title, content) => {
   return await new Promise((resolve) => {

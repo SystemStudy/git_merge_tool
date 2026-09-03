@@ -96,6 +96,7 @@ export const useCherryPickAndPush = ({
     try {
 
       // 在循环开始前保存 selectedCommits 的副本，确保在循环期间不会被修改
+      // （实际执行顺序由 runCherryPickLoop 内部按提交时间升序排序）
       const commitsToCherryPick = [...selectedCommits];
       console.log(`[${new Date().toISOString()}] [handleCherryPickAndPush] 保存提交列表副本: ${commitsToCherryPick.length}个提交`, commitsToCherryPick);
 
@@ -161,6 +162,7 @@ export const useCherryPickAndPush = ({
         // 逐 commit cherry-pick + 冲突处理 + 基线替换（抽取到公共函数）
         const loopResult = await runCherryPickLoop({
           commitsToCherryPick,
+          findCommitByHash,
           targetBranch,
           setProgress: setCherryPickProgress,
           handleAutoMergeLanguageFiles,

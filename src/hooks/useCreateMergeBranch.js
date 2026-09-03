@@ -134,6 +134,7 @@ export const useCreateMergeBranch = ({
     console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 当前用户名: ${username}`);
 
     // 在循环开始前保存 selectedCommits 的副本，确保在循环期间不会被修改
+    // （实际执行顺序由 runCherryPickLoop 内部按提交时间升序排序）
     const commitsToCherryPick = [...selectedCommits];
     console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 保存提交列表副本: ${commitsToCherryPick.length}个提交`, commitsToCherryPick);
 
@@ -303,6 +304,7 @@ export const useCreateMergeBranch = ({
         // throwOnError: true 时，用户终止会抛异常被外层 catch 捕获，无需检查返回值
         await runCherryPickLoop({
           commitsToCherryPick,
+          findCommitByHash,
           targetBranch,
           mergeBranchName,
           setProgress: setMergeProgress,
@@ -398,7 +400,10 @@ export const useCreateMergeBranch = ({
 
       setMergeProgress(prev => ({
         ...prev,
+        // 第二阶段每个分支包含：推送 + 检查已存在MR并创建/跳过，共 2 步，
+        // 第一阶段每分支 1 步，因此总进度换算为 totalOperations * 3
         current: totalOperations,
+        total: totalOperations * 3,
         status: '推送和创建合并请求...'
       }));
 
@@ -411,6 +416,7 @@ export const useCreateMergeBranch = ({
         
         setMergeProgress(prev => ({
           ...prev,
+          current: totalOperations + currentOp * 2 - 1,
           status: `推送 ${currentOp}/${totalOperations}: ${mergeBranchName}`
         }));
 
@@ -418,42 +424,80 @@ export const useCreateMergeBranch = ({
 
         setMergeProgress(prev => ({
           ...prev,
-          status: `创建合并请求 ${currentOp}/${totalOperations}: ${targetBranch}`
+          status: `检查合并请求 ${currentOp}/${totalOperations}: ${mergeBranchName}`
         }));
 
-        const mergeRequestResult = await window.electronAPI.gitlab.createMergeRequest(
+        // 创建合并请求前，先校验该合并分支是否已存在打开的合并请求（常见于"合并到已有分支"场景）。
+        // 若已存在则跳过创建，直接复用已有 MR 并在结果列表中标记"已存在合并请求"。
+        let mrUrl = '';
+        let existingMr = false;
+        let mrError = null;
+
+        const existingMrResult = await window.electronAPI.gitlab.getMergeRequests(
           settings.gitlabServerUrl,
           settings.gitlabAccessToken,
           projectId,
           mergeBranchName,
-          targetBranch,
-          `${mergeBranchName} -> ${targetBranch}`,
-          `由 Git合并辅助工具自动创建\n\n源分支: ${currentBranch}\n目标分支: ${targetBranch}\n提交数量: ${commitsToCherryPick.length}`
+          targetBranch
         );
 
-        let mrUrl = '';
-        if (mergeRequestResult.success) {
-          mrUrl = `${settings.gitlabServerUrl.replace(/\/$/, '')}/${projectPath}/-/merge_requests/${mergeRequestResult.mergeRequest?.iid || ''}`;
-          console.log(`[${opTimestamp}] [handleCreateMergeBranch] 合并请求创建成功: ${mrUrl}`);
-        } else {
-          console.error(`[${opTimestamp}] [handleCreateMergeBranch] 合并请求创建失败:`, mergeRequestResult.error);
+        if (existingMrResult.success && existingMrResult.mergeRequests?.length > 0) {
+          // 已存在打开的合并请求，不再重复创建
+          const existing = existingMrResult.mergeRequests[0];
+          existingMr = true;
+          mrUrl = existing.web_url ||
+            `${settings.gitlabServerUrl.replace(/\/$/, '')}/${projectPath}/-/merge_requests/${existing.iid || ''}`;
+          console.log(`[${opTimestamp}] [handleCreateMergeBranch] 分支已存在合并请求，跳过创建: ${mrUrl}`);
+          setMergeProgress(prev => ({
+            ...prev,
+            status: `已存在合并请求，跳过创建 ${currentOp}/${totalOperations}: ${mergeBranchName}`
+          }));
+        } else if (!existingMrResult.success) {
+          // 查询失败时不阻断，按常规流程尝试创建
+          console.error(`[${opTimestamp}] [handleCreateMergeBranch] 查询已存在合并请求失败:`, existingMrResult.error);
+        }
+
+        if (!existingMr) {
+          setMergeProgress(prev => ({
+            ...prev,
+            status: `创建合并请求 ${currentOp}/${totalOperations}: ${targetBranch}`
+          }));
+
+          const mergeRequestResult = await window.electronAPI.gitlab.createMergeRequest(
+            settings.gitlabServerUrl,
+            settings.gitlabAccessToken,
+            projectId,
+            mergeBranchName,
+            targetBranch,
+            `${mergeBranchName} -> ${targetBranch}`,
+            `由 Git合并辅助工具自动创建\n\n源分支: ${currentBranch}\n目标分支: ${targetBranch}\n提交数量: ${commitsToCherryPick.length}`
+          );
+
+          if (mergeRequestResult.success) {
+            mrUrl = `${settings.gitlabServerUrl.replace(/\/$/, '')}/${projectPath}/-/merge_requests/${mergeRequestResult.mergeRequest?.iid || ''}`;
+            console.log(`[${opTimestamp}] [handleCreateMergeBranch] 合并请求创建成功: ${mrUrl}`);
+          } else {
+            mrError = mergeRequestResult.error;
+            console.error(`[${opTimestamp}] [handleCreateMergeBranch] 合并请求创建失败:`, mergeRequestResult.error);
+          }
         }
 
         results.push({
-          success: mergeRequestResult.success,
+          success: existingMr || !mrError,
           sourceBranch: currentBranch,
           targetBranch: targetBranch,
           mergeBranch: mergeBranchName,
           mrUrl: mrUrl,
-          error: mergeRequestResult.error || null
+          existingMr: existingMr,
+          error: mrError
         });
 
         setMergeProgress(prev => ({
           ...prev,
-          current: totalOperations + currentOp,
+          current: totalOperations + currentOp * 2,
           results: [...results]
         }));
-        
+
         console.log(`[${opTimestamp}] [handleCreateMergeBranch] 第 ${currentOp}/${totalOperations} 个目标分支推送和MR创建完成`);
       } // end for branchInfos（推送 + 创建 MR 循环）
       } // end if (hasLocalWork) - second phase
