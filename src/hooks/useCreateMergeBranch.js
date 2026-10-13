@@ -12,6 +12,7 @@ import {
   extractIssueNumber,
   generateBranchName,
   ensureAuthorEmailCompliance,
+  stashUncommittedChangesIfNeeded,
 } from '../utils/workspaceHelpers';
 import { showVersionJsonDialog } from '../components/VersionJsonModal';
 import { applyVersionJsonAndSquash } from '../utils/versionJsonHelpers';
@@ -37,6 +38,7 @@ export const useCreateMergeBranch = ({
   handleAutoMergeLanguageFiles,
   conflictResolveRef,
   findCommitByHash,
+  commitList,
   loadCurrentBranch,
   loadBranches,
   setSettings,
@@ -114,22 +116,6 @@ export const useCreateMergeBranch = ({
       console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 用户已填写 version.json 信息: issue=${versionJsonData.issue}, modules=${versionJsonData.modules.join('/')}`);
     }
 
-    // 检查是否有未提交的更改，如果有则自动 stash
-    const hasUncommitted = await window.electronAPI.git.hasUncommittedChanges();
-    if (hasUncommitted) {
-      console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 检测到未提交的更改，自动 stash`);
-      await window.electronAPI.git.stashCreate('Git合并辅助工具自动暂存');
-      message.info('已自动暂存未提交的更改');
-    }
-
-    setMergeProgress({
-      visible: true,
-      current: 0,
-      total: totalOperations * 2,
-      status: '正在准备创建合并分支...',
-      results: []
-    });
-
     console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 提取到问题单号: ${issueNumber || '无'}`);
     console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 当前用户名: ${username}`);
 
@@ -142,8 +128,26 @@ export const useCreateMergeBranch = ({
     let originalBranch = null;
     const createdBranches = [];
     const branchInfos = [];
+    // 是否成功自动 stash，用于结束时精确恢复（stash 失败时不会误 pop）
+    let stashed = false;
 
     try {
+      // 有未提交改动时自动暂存；若仓库处于未解决的合并冲突则中止并给出明确提示
+      // （git 不允许在冲突状态下 stash）。放在 try 内，保证失败时也能复位 loading
+      const stashResult = await stashUncommittedChangesIfNeeded('Git合并辅助工具自动暂存');
+      if (!stashResult.ok) {
+        return;
+      }
+      stashed = stashResult.stashed;
+
+      setMergeProgress({
+        visible: true,
+        current: 0,
+        total: totalOperations * 2,
+        status: '正在准备创建合并分支...',
+        results: []
+      });
+
       // ========== 开始处理本地仓库目标分支 ==========
       if (hasLocalWork) {
         console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] ========== 开始处理本地仓库目标分支 ==========`);
@@ -206,11 +210,20 @@ export const useCreateMergeBranch = ({
               ...prev,
               status: `强制同步已有分支(以远程覆盖本地): ${actualBranchName}`
             }));
-            const syncResult = await window.electronAPI.git.forceSyncBranch(actualBranchName);
-            if (syncResult.remoteExists === false) {
-              console.log(`[handleCreateMergeBranch] 远程分支不存在: origin/${actualBranchName}，已跳过远程更新，继续使用本地分支`);
+            // 合并分支与其 MR 都属于本项目（origin），这里显式指定 origin，不依赖本地 upstream
+            const syncResult = await window.electronAPI.git.forceSyncBranch(actualBranchName, { remote: 'origin' });
+            if (syncResult.success === false) {
+              console.log(`[handleCreateMergeBranch] 未能同步远程分支 ${actualBranchName}: ${syncResult.error}，继续使用本地分支`);
             } else {
-              console.log(`[${opTimestamp}] [handleCreateMergeBranch] 已强制同步已有分支至远程最新: ${actualBranchName}`);
+              console.log(`[${opTimestamp}] [handleCreateMergeBranch] 已从 ${syncResult.remote}/${syncResult.remoteBranch} 强制同步已有分支至远程最新: ${actualBranchName}`);
+            }
+            // 复用已有分支同样会在本地占用该分支（forceSyncBranch 会 checkout 本地分支，
+            // 本地不存在时基于 origin/<branch> 创建），因此要与新建分支走同一套本地清理：
+            // 记入 createdBranches，结束后由 finally 统一删除本地分支（内容已推送到远程，不影响 MR）。
+            // 放在同步成功之后记录：若同步本身抛错，则不删除可能本就存在的本地分支，避免误删本地提交
+            if (!createdBranches.includes(actualBranchName)) {
+              createdBranches.push(actualBranchName);
+              console.log(`[${opTimestamp}] [handleCreateMergeBranch] 记录复用的本地分支用于后续清理: ${actualBranchName}`);
             }
           } else if (userAction === 'delete-remote') {
             console.log(`[${opTimestamp}] [handleCreateMergeBranch] 用户选择删除远程分支并重建: ${conflictCheck.conflictingBranch}`);
@@ -304,7 +317,7 @@ export const useCreateMergeBranch = ({
         // throwOnError: true 时，用户终止会抛异常被外层 catch 捕获，无需检查返回值
         await runCherryPickLoop({
           commitsToCherryPick,
-          findCommitByHash,
+          commitList,
           targetBranch,
           mergeBranchName,
           setProgress: setMergeProgress,
@@ -572,7 +585,7 @@ export const useCreateMergeBranch = ({
       setLoading(false);
       
       // 如果之前自动 stash 了未提交的更改，现在恢复
-      if (hasUncommitted) {
+      if (stashed) {
         console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 恢复之前 stash 的更改`);
         try {
           await window.electronAPI.git.stashPop();

@@ -1,7 +1,7 @@
 import { message, Modal } from 'antd';
 import { applyBaselineReplacementAndSquash } from '../utils/baselineReplacement';
 import { isMultiLanguageConflict } from '../utils/mergeUtils';
-import { showSkipAbortDialog, sortCommitsByDateAsc } from '../utils/workspaceHelpers';
+import { showSkipAbortDialog, sortCommitsByListOrderDesc } from '../utils/workspaceHelpers';
 
 /**
  * 执行 cherry-pick 循环（逐 commit cherry-pick + 冲突处理 + 基线替换）
@@ -9,8 +9,8 @@ import { showSkipAbortDialog, sortCommitsByDateAsc } from '../utils/workspaceHel
  *
  * @param {Object} params
  * @param {string[]} params.commitsToCherryPick - 要 cherry-pick 的提交 hash 列表
- * @param {Function} [params.findCommitByHash] - hash → 提交对象查找函数，
- *        用于按提交时间升序执行遴选（界面列表倒序，勾选顺序可能逆序）；不传则按传入顺序执行
+ * @param {Array<{hash: string}>} [params.commitList] - 当前界面显示的提交列表（顺序即显示顺序），
+ *        用于按其在列表中的位置逆序执行遴选；不传则按传入顺序执行
  * @param {string} params.targetBranch - 目标分支
  * @param {string} [params.mergeBranchName] - 合并分支名（handleCreateMergeBranch 使用，会写入结果对象）
  * @param {Function} params.setProgress - React state setter for progress（接受 updater function）
@@ -33,7 +33,7 @@ import { showSkipAbortDialog, sortCommitsByDateAsc } from '../utils/workspaceHel
 export async function runCherryPickLoop(params) {
   const {
     commitsToCherryPick,
-    findCommitByHash,
+    commitList,
     targetBranch,
     mergeBranchName,
     setProgress,
@@ -94,10 +94,11 @@ export async function runCherryPickLoop(params) {
     status: `Cherry-pick 提交到: ${targetBranch}`
   }));
 
-  // 按提交时间升序排序，保证从最早的提交开始遴选（界面列表是倒序，勾选顺序可能逆序）。
-  // 未提供 findCommitByHash 或提交对象缺失时，保持传入顺序执行
-  const orderedCommits = findCommitByHash
-    ? sortCommitsByDateAsc(commitsToCherryPick, findCommitByHash)
+  // 按「界面列表中的位置」逆序排列，保证从最早的提交开始遴选（界面列表是最新在前，
+  // 勾选顺序可能与之相反）。不使用提交时间，避免受 log.date 配置 / 时间相同等影响。
+  // 未提供 commitList 或提交不在列表中时，保持传入顺序执行
+  const orderedCommits = commitList
+    ? sortCommitsByListOrderDesc(commitsToCherryPick, commitList)
     : commitsToCherryPick;
 
   console.log(`[${opTimestamp}] [${logPrefix}] 开始逐 commit cherry-pick: ${orderedCommits.length} 个提交`);

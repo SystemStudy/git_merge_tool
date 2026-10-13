@@ -7,7 +7,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getRecent: () => ipcRenderer.invoke('get-recent-projects'),
     remove: (projectPath) => ipcRenderer.invoke('remove-recent-project', projectPath),
     selectDirectory: () => ipcRenderer.invoke('select-directory'),
-    open: (projectPath) => ipcRenderer.invoke('open-project', projectPath)
+    open: (projectPath) => ipcRenderer.invoke('open-project', projectPath),
+    setActive: (projectPath) => ipcRenderer.invoke('set-active-project', projectPath)
   },
 
   // 设置相关
@@ -25,14 +26,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getUserConfig: () => ipcRenderer.invoke('git-get-user-config'),
     fetch: () => ipcRenderer.invoke('git-fetch'),
     pull: (branch) => ipcRenderer.invoke('git-pull', branch),
-    forceSyncBranch: (branch) => ipcRenderer.invoke('git-force-sync-branch', branch),
+    // options 可选：{ remote, remoteBranch }，用户手动指定目标分支的推送目标
+    forceSyncBranch: (branch, options) => ipcRenderer.invoke('git-force-sync-branch', branch, options),
     checkout: (branch) => ipcRenderer.invoke('git-checkout', branch),
     cherryPick: (commitShas) => ipcRenderer.invoke('git-cherry-pick', commitShas),
-    push: (branch) => ipcRenderer.invoke('git-push', branch),
+    // remote/remoteBranch 省略时推送到 origin 的同名分支；遴选推送会传入解析出的推送目标
+    push: (branch, remote, remoteBranch) => ipcRenderer.invoke('git-push', branch, remote, remoteBranch),
     createBranch: (branchName, baseBranch) => ipcRenderer.invoke('git-create-branch', branchName, baseBranch),
     deleteLocalBranch: (branchName, force) => ipcRenderer.invoke('git-delete-local-branch', branchName, force),
     deleteRemoteBranch: (branchName) => ipcRenderer.invoke('git-delete-remote-branch', branchName),
     hasUncommittedChanges: () => ipcRenderer.invoke('git-has-uncommitted-changes'),
+    getUnmergedFiles: () => ipcRenderer.invoke('git-get-unmerged-files'),
     checkHasNewCommits: (targetBranch) => ipcRenderer.invoke('git-check-has-new-commits', targetBranch),
     stashCreate: (message) => ipcRenderer.invoke('git-stash-create', message),
     stashPop: () => ipcRenderer.invoke('git-stash-pop'),

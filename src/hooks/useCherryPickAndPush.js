@@ -5,7 +5,7 @@
 import { message } from 'antd';
 import { normalizeVersion } from '../utils/versionBaseline';
 import { runCherryPickLoop } from './useCherryPickLoop';
-import { validateCustomBranches, ensureAuthorEmailCompliance } from '../utils/workspaceHelpers';
+import { validateCustomBranches, ensureAuthorEmailCompliance, promptRemoteRepoForBranch, stashUncommittedChangesIfNeeded } from '../utils/workspaceHelpers';
 
 /**
  * 遴选推送整合按钮处理函数 - 添加进度条和成功弹窗
@@ -28,6 +28,7 @@ export const useCherryPickAndPush = ({
   loadCurrentBranch,
   loadCommits,
   findCommitByHash,
+  commitList,
   settings,
   setSettings,
 }) => {
@@ -73,27 +74,31 @@ export const useCherryPickAndPush = ({
       return;
     }
 
-    // 检查是否有未提交的更改，如果有则自动 stash
-    const hasUncommitted = await window.electronAPI.git.hasUncommittedChanges();
-    if (hasUncommitted) {
-      console.log(`[${new Date().toISOString()}] [handleCherryPickAndPush] 检测到未提交的更改，自动 stash`);
-      await window.electronAPI.git.stashCreate('Git合并辅助工具自动暂存');
-      message.info('已自动暂存未提交的更改');
-    }
-
-    setCherryPickProgress({
-      visible: true,
-      current: 0,
-      total: totalOperations * 2,
-      status: '正在准备遴选推送...',
-      results: []
-    });
-
     // 存储成功 cherry-pick 的分支，用于第二阶段推送
     const cherryPickedBranches = [];
+    // 目标分支 -> 所属远程仓库（第一阶段同步时解析，第二阶段推送沿用，避免重复探测）
+    const branchRemotes = new Map();
     const originalBranch = currentBranch;
+    // 是否成功自动 stash，用于结束时精确恢复（stash 失败时不会误 pop）
+    let stashed = false;
 
     try {
+
+      // 有未提交改动时自动暂存；若仓库处于未解决的合并冲突则中止并给出明确提示
+      // （git 不允许在冲突状态下 stash）。放在 try 内，保证失败时也能复位 loading
+      const stashResult = await stashUncommittedChangesIfNeeded('Git合并辅助工具自动暂存');
+      if (!stashResult.ok) {
+        return;
+      }
+      stashed = stashResult.stashed;
+
+      setCherryPickProgress({
+        visible: true,
+        current: 0,
+        total: totalOperations * 2,
+        status: '正在准备遴选推送...',
+        results: []
+      });
 
       // 在循环开始前保存 selectedCommits 的副本，确保在循环期间不会被修改
       // （实际执行顺序由 runCherryPickLoop 内部按提交时间升序排序）
@@ -133,14 +138,56 @@ export const useCherryPickAndPush = ({
 
         setCherryPickProgress(prev => ({
           ...prev,
-          status: `强制同步分支(以远程覆盖本地): ${targetBranch}`
+          status: `强制同步分支(以所属远程仓库覆盖本地): ${targetBranch}`
         }));
 
-        // 强制使用远程分支覆盖本地分支（远程不存在时跳过更新）
-        const syncResult = await window.electronAPI.git.forceSyncBranch(targetBranch);
-        if (syncResult.remoteExists === false) {
-          console.log(`[handleCherryPickAndPush] 远程分支不存在: origin/${targetBranch}，已跳过远程更新，继续使用本地分支`);
+        // 目标分支的推送目标优先取本地分支的 upstream；识别不到时弹窗由用户填写（不做名字推断）。
+        // 填错（例如所选仓库上没有该分支名）时不再直接跳过整个分支，而是当场重新弹窗让用户改，
+        // 最多 3 次，避免一次笔误就中断整个遴选
+        const MAX_TARGET_ATTEMPTS = 3;
+        let syncResult = await window.electronAPI.git.forceSyncBranch(targetBranch);
+        let manualTarget = null;
+
+        for (let attempt = 1; syncResult.success === false && attempt <= MAX_TARGET_ATTEMPTS; attempt++) {
+          const retryable = syncResult.code === 'no-upstream'
+            || syncResult.code === 'unknown-remote'
+            || syncResult.code === 'fetch-failed';
+          if (!retryable) break;
+
+          const chosen = await promptRemoteRepoForBranch({
+            branch: targetBranch,
+            remotes: syncResult.remotes || [],
+            // 首次用默认说明文案，重试时把上次失败原因显示出来
+            error: attempt > 1 ? syncResult.error : '',
+            initialTarget: manualTarget
+          });
+          if (!chosen) {
+            syncResult = { ...syncResult, cancelled: true };
+            break;
+          }
+          manualTarget = chosen;
+          console.log(`[${opTimestamp}] [handleCherryPickAndPush] 用户指定 ${targetBranch} 的推送目标(第 ${attempt} 次): ${chosen.remote}/${chosen.remoteBranch}`);
+          syncResult = await window.electronAPI.git.forceSyncBranch(targetBranch, chosen);
+          if (syncResult.success === false && attempt < MAX_TARGET_ATTEMPTS) {
+            console.warn(`[${opTimestamp}] [handleCherryPickAndPush] ${targetBranch} 推送目标不可用，等待重新填写: ${syncResult.error}`);
+          }
         }
+
+        if (syncResult.success === false) {
+          const reason = syncResult.cancelled
+            ? `已跳过：${syncResult.error || '未指定推送目标'}`
+            : (syncResult.error || `无法确定分支 ${targetBranch} 的推送目标`);
+          console.warn(`[handleCherryPickAndPush] 跳过目标分支 ${targetBranch}: ${reason}`);
+          results.push({ success: false, targetBranch, error: reason });
+          setCherryPickProgress(prev => ({
+            ...prev,
+            current: currentOp,
+            results: [...results]
+          }));
+          continue;
+        }
+        branchRemotes.set(targetBranch, { remote: syncResult.remote, remoteBranch: syncResult.remoteBranch });
+        console.log(`[${opTimestamp}] [handleCherryPickAndPush] 目标分支 ${targetBranch} 将推送到 ${syncResult.remote}/${syncResult.remoteBranch}（${syncResult.remoteSource === 'upstream' ? '分支 upstream 配置' : '用户手动指定'}）`);
 
         // 读取目标分支的 pom 版本，用于跨版本替换方向判定（比全局配置匹配更可靠）
         let targetVersion = null;
@@ -162,7 +209,7 @@ export const useCherryPickAndPush = ({
         // 逐 commit cherry-pick + 冲突处理 + 基线替换（抽取到公共函数）
         const loopResult = await runCherryPickLoop({
           commitsToCherryPick,
-          findCommitByHash,
+          commitList,
           targetBranch,
           setProgress: setCherryPickProgress,
           handleAutoMergeLanguageFiles,
@@ -213,19 +260,24 @@ export const useCherryPickAndPush = ({
         }));
 
         try {
+          // 推送到解析出的远程仓库与远程分支（可能是 origin 之外的仓库）
+          const target = branchRemotes.get(targetBranch) || { remote: 'origin', remoteBranch: targetBranch };
+
           // 切换到目标分支
           await window.electronAPI.git.checkout(targetBranch);
-          
+
           // 推送
-          await window.electronAPI.git.push(targetBranch);
+          await window.electronAPI.git.push(targetBranch, target.remote, target.remoteBranch);
 
           results.push({
             success: true,
             targetBranch: targetBranch,
-            message: `成功推送到 ${targetBranch}`
+            remote: target.remote,
+            remoteBranch: target.remoteBranch,
+            message: `成功推送到 ${target.remote}/${target.remoteBranch}`
           });
 
-          console.log(`[${opTimestamp}] [handleCherryPickAndPush] ${targetBranch} 推送成功`);
+          console.log(`[${opTimestamp}] [handleCherryPickAndPush] ${targetBranch} 推送成功（${target.remote}/${target.remoteBranch}）`);
 
         } catch (error) {
           console.error(`[${opTimestamp}] [handleCherryPickAndPush] ${targetBranch} 推送失败:`, error);
@@ -292,7 +344,7 @@ export const useCherryPickAndPush = ({
       setLoading(false);
 
       // 如果之前自动 stash 了未提交的更改，现在恢复
-      if (hasUncommitted) {
+      if (stashed) {
         console.log(`[${new Date().toISOString()}] [handleCherryPickAndPush] 恢复之前 stash 的更改`);
         try {
           await window.electronAPI.git.stashPop();

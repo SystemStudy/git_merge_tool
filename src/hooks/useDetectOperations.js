@@ -1,6 +1,6 @@
 import { useCallback } from 'react';
 import { message } from 'antd';
-import { validateCustomBranches as validateCustomBranchesUtil, sortCommitsByDateAsc } from '../utils/workspaceHelpers';
+import { validateCustomBranches as validateCustomBranchesUtil, sortCommitsByListOrderDesc, stashUncommittedChangesIfNeeded } from '../utils/workspaceHelpers';
 
 export function useDetectOperations({
   selectedCommits,
@@ -9,6 +9,7 @@ export function useDetectOperations({
   currentBranch,
   currentUser,
   findCommitByHash,
+  commitList,
   loadCurrentBranch,
   setConflictDetecting,
   setConflictProgress,
@@ -65,17 +66,23 @@ export function useDetectOperations({
       status: '正在准备检测冲突...'
     });
 
-    // 按提交时间升序排序，保证从最早的提交开始遴选（界面列表是倒序，勾选顺序可能逆序）
-    const commitsToCherryPick = sortCommitsByDateAsc([...selectedCommits], findCommitByHash);
+    // 按「界面列表中的位置」逆序排列，保证从最早的提交开始遴选（界面列表是最新在前）
+    const commitsToCherryPick = sortCommitsByListOrderDesc([...selectedCommits], commitList);
     const results = [];
     const originalBranch = currentBranch;
     const username = currentUser.name || 'unknown';
 
+    // 是否成功自动 stash，用于结束时精确恢复（stash 失败时不会误 pop）
+    let stashed = false;
+
     try {
-      const hasChanges = await window.electronAPI.git.hasUncommittedChanges();
-      if (hasChanges) {
-        await window.electronAPI.git.stashCreate('Git合并辅助冲突检测stash');
+      // 有未提交改动时自动暂存；若仓库处于未解决的合并冲突则中止并给出明确提示
+      // （git 不允许在冲突状态下 stash）
+      const stashResult = await stashUncommittedChangesIfNeeded('Git合并辅助冲突检测stash');
+      if (!stashResult.ok) {
+        return;
       }
+      stashed = stashResult.stashed;
 
       for (let i = 0; i < effectiveBranches.length; i++) {
         const targetBranch = effectiveBranches[i];
@@ -92,10 +99,10 @@ export function useDetectOperations({
         }));
 
         try {
-          // 强制使用远程分支覆盖本地分支（远程不存在时跳过更新）
+          // 强制使用目标分支所属远程仓库覆盖本地分支（远程仓库不一定是 origin，由主进程解析）
           const syncResult = await window.electronAPI.git.forceSyncBranch(targetBranch);
-          if (syncResult.remoteExists === false) {
-            console.log(`[handleDetectConflicts] 远程分支不存在: origin/${targetBranch}，已跳过远程更新，继续使用本地分支`);
+          if (syncResult.success === false) {
+            console.log(`[handleDetectConflicts] 同步目标分支 ${targetBranch} 失败: ${syncResult.error}，继续使用本地分支`);
           }
 
           await window.electronAPI.git.createBranch(tempBranchName, `origin/${targetBranch}`);
@@ -170,8 +177,9 @@ export function useDetectOperations({
 
       await window.electronAPI.git.checkout(originalBranch);
 
-      if (hasChanges) {
+      if (stashed) {
         await window.electronAPI.git.stashPop();
+        stashed = false;
       }
 
       console.log(`[${new Date().toISOString()}] [handleDetectConflicts] 检测完成，结果:`, results);
@@ -195,20 +203,20 @@ export function useDetectOperations({
         // ignore
       }
 
-      try {
-        const hasChanges = await window.electronAPI.git.hasUncommittedChanges();
-        if (hasChanges) {
+      if (stashed) {
+        try {
           await window.electronAPI.git.stashPop();
+          stashed = false;
+        } catch (e) {
+          // ignore
         }
-      } catch (e) {
-        // ignore
       }
     } finally {
       setConflictDetecting(false);
       setConflictProgress(prev => ({ ...prev, visible: false }));
       await loadCurrentBranch();
     }
-  }, [selectedCommits, selectedTargetBranches, mergeType, currentBranch, currentUser, loadCurrentBranch, setConflictDetecting, setConflictProgress, setConflictResultModal]);
+  }, [selectedCommits, selectedTargetBranches, mergeType, currentBranch, currentUser, commitList, loadCurrentBranch, setConflictDetecting, setConflictProgress, setConflictResultModal]);
 
   const handleDetectChanges = useCallback(async () => {
     if (selectedCommits.length === 0) {

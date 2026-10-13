@@ -10,7 +10,6 @@ import {
   Spin,
 } from 'antd';
 import {
-  ArrowLeftOutlined,
   ReloadOutlined,
   BranchesOutlined,
   GlobalOutlined,
@@ -44,7 +43,7 @@ import { useCreateMergeBranch } from '../hooks/useCreateMergeBranch';
 
 const { Header, Content } = Layout;
 
-const MainWorkspace = ({ project, onClose, onThemeColorChange }) => {
+const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
   const [branches, setBranches] = useState([]);
   const [currentBranch, setCurrentBranch] = useState('');
   const [commits, setCommits] = useState([]);
@@ -74,6 +73,14 @@ const MainWorkspace = ({ project, onClose, onThemeColorChange }) => {
   const [branchSwitcherVisible, setBranchSwitcherVisible] = useState(false);
   const [selectedViewBranch, setSelectedViewBranch] = useState(''); // 弹窗中临时选中的分支
   const [branchSearchText, setBranchSearchText] = useState(''); // 分支搜索文本
+
+  // 页签重新激活时刷新用的镜像 ref：异步回调中读取最新的查看分支 / 初始化状态
+  const viewBranchRef = useRef(viewBranch);
+  viewBranchRef.current = viewBranch;
+  const initializedRef = useRef(initialized);
+  initializedRef.current = initialized;
+  // 记录已处理的 refreshToken：首次挂载（值相等）不触发刷新，仅页签重新进入时触发
+  const lastRefreshTokenRef = useRef(refreshToken);
 
   // 防抖搜索：延迟500ms再触发过滤，避免每输入一个字符就触发重新渲染
   useEffect(() => {
@@ -126,6 +133,34 @@ const MainWorkspace = ({ project, onClose, onThemeColorChange }) => {
   const findCommitByHash = useCallback((hash) => {
     return commits.find(c => c.hash === hash) || allCommits.find(c => c.hash === hash);
   }, [commits, allCommits]);
+
+  // 使用 useMemo 缓存过滤后的提交记录，依赖 debouncedSearchText（防抖后的搜索词）
+  // 这里的顺序就是界面列表的显示顺序；遴选时按它的逆序执行（最早的先遴选），
+  // 因此必须定义在调用各遴选 hook 之前
+  const filteredCommits = useMemo(() => {
+    const startTime = performance.now();
+    const source = debouncedSearchText ? allCommits : commits;
+    const filtered = source.filter(commit => {
+      const matchesSearch = !debouncedSearchText ||
+        commit.message?.toLowerCase().includes(debouncedSearchText.toLowerCase()) ||
+        commit.author_name?.toLowerCase().includes(debouncedSearchText.toLowerCase()) ||
+        commit.hash === debouncedSearchText;
+
+      const matchesMyCommits = !showMyCommits ||
+        commit.author_name === currentUser.name ||
+        commit.author_name === currentUser.email ||
+        (currentUser.name && commit.author_name?.includes(currentUser.name));
+
+      return matchesSearch && matchesMyCommits;
+    });
+
+    const duration = performance.now() - startTime;
+    if (duration > 50) {
+      console.warn(`[PERFORMANCE] filteredCommits 计算耗时 ${duration.toFixed(2)}ms (过滤了 ${filtered.length} 条记录)`);
+    }
+
+    return filtered;
+  }, [commits, allCommits, debouncedSearchText, showMyCommits, currentUser]);
 
   // 优化：使用 useCallback 缓存选择切换函数，并添加性能监控
   const toggleCommitSelection = useCallback((hash) => {
@@ -454,6 +489,49 @@ const MainWorkspace = ({ project, onClose, onThemeColorChange }) => {
     return () => clearTimeout(searchDebouncerRef.current);
   }, [searchText, viewBranch]);
 
+  // 重新进入已打开页签（App 递增 refreshToken）、或从其他软件切回本应用时，
+  // 重读仓库最新状态：本地分支列表 + 当前分支 + 以仓库真实当前分支为准的最新本地提交。
+  // 静默刷新（不弹加载弹窗，本地读取很快），且不 fetch、不触碰工作区
+  const refreshActiveState = async () => {
+    // 刷新进行中，或正有操作在执行（遴选 / 创建合并分支 / 冲突、变更、版本检测）时跳过：
+    // 这些操作会临时 checkout 目标分支，此刻读到的是临时分支而非仓库真实当前分支；
+    // 操作结束后 hook 自身会重读当前分支与提交，状态依然是最新的
+    if (isRefreshingRef.current || loading || conflictDetecting || changeDetecting || versionDetecting) return;
+    isRefreshingRef.current = true;
+    try {
+      await loadBranches();
+
+      const branch = await loadCurrentBranch();
+      if (!branch) return;
+
+      // 仓库当前分支已变化（如在终端 / IDE 中切换过分支）时，跟随真实当前分支
+      if (branch !== viewBranchRef.current) {
+        loadedViewBranchRef.current = branch; // 提交已在本函数内加载，阻止 viewBranch effect 重复加载
+        setViewBranch(branch);
+        setSelectedCommits([]);
+      }
+
+      setSearchText('');
+      setShowMyCommits(false);
+      setAllCommits([]);
+      allCommitsLoadedRef.current = false;
+      await loadCommits(branch, true, false);
+    } catch (e) {
+      console.error('[refreshActiveState] 重新读取仓库状态失败:', e);
+    } finally {
+      isRefreshingRef.current = false;
+    }
+  };
+
+  // 仅在页签被重新激活（refreshToken 变化）且首屏初始化完成后刷新仓库状态
+  useEffect(() => {
+    if (refreshToken === undefined || refreshToken === lastRefreshTokenRef.current) return;
+    lastRefreshTokenRef.current = refreshToken;
+    if (!initializedRef.current) return;
+    refreshActiveState();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshToken]);
+
   // 刷新本地提交记录内容：仅重载当前查看分支的本地提交列表，不触碰仓库状态
   // 本地刷新速度很快，不弹 Modal loading，避免弹窗一闪而过影响体验
   const handleRefreshLocal = async () => {
@@ -516,6 +594,7 @@ const MainWorkspace = ({ project, onClose, onThemeColorChange }) => {
     loadCurrentBranch,
     loadCommits,
     findCommitByHash,
+    commitList: filteredCommits,
     settings,
     setSettings,
   });
@@ -542,6 +621,7 @@ const MainWorkspace = ({ project, onClose, onThemeColorChange }) => {
     handleAutoMergeLanguageFiles,
     conflictResolveRef,
     findCommitByHash,
+    commitList: filteredCommits,
     loadCurrentBranch,
     loadBranches,
     setSettings,
@@ -559,6 +639,7 @@ const MainWorkspace = ({ project, onClose, onThemeColorChange }) => {
     currentBranch,
     currentUser,
     findCommitByHash,
+    commitList: filteredCommits,
     loadCurrentBranch,
     setConflictDetecting,
     setConflictProgress,
@@ -572,32 +653,6 @@ const MainWorkspace = ({ project, onClose, onThemeColorChange }) => {
   });
 
   const isDetectConflictDisabled = selectedCommits.length === 0 || selectedTargetBranches.length === 0 || conflictDetecting;
-
-  // 使用 useMemo 缓存过滤后的提交记录，依赖 debouncedSearchText（防抖后的搜索词）
-  const filteredCommits = useMemo(() => {
-    const startTime = performance.now();
-    const source = debouncedSearchText ? allCommits : commits;
-    const filtered = source.filter(commit => {
-      const matchesSearch = !debouncedSearchText ||
-        commit.message?.toLowerCase().includes(debouncedSearchText.toLowerCase()) ||
-        commit.author_name?.toLowerCase().includes(debouncedSearchText.toLowerCase()) ||
-        commit.hash === debouncedSearchText;
-
-      const matchesMyCommits = !showMyCommits ||
-        commit.author_name === currentUser.name ||
-        commit.author_name === currentUser.email ||
-        (currentUser.name && commit.author_name?.includes(currentUser.name));
-
-      return matchesSearch && matchesMyCommits;
-    });
-
-    const duration = performance.now() - startTime;
-    if (duration > 50) {
-      console.warn(`[PERFORMANCE] filteredCommits 计算耗时 ${duration.toFixed(2)}ms (过滤了 ${filtered.length} 条记录)`);
-    }
-
-    return filtered;
-  }, [commits, allCommits, debouncedSearchText, showMyCommits, currentUser]);
 
   // 优化：创建选中状态的 Set 用于快速查找
   const selectedCommitsSet = useMemo(() => {
@@ -616,9 +671,6 @@ const MainWorkspace = ({ project, onClose, onThemeColorChange }) => {
     <Layout className="main-workspace">
       <Header className="workspace-header">
         <Space>
-          <Button icon={<ArrowLeftOutlined />} onClick={onClose}>
-            返回
-          </Button>
           <span className="project-name">{project?.info?.name}</span>
           <Tag
             color="blue"
@@ -718,7 +770,7 @@ const MainWorkspace = ({ project, onClose, onThemeColorChange }) => {
         width={600}
         open={settingsVisible}
         onClose={() => setSettingsVisible(false)}
-        rootStyle={{ top: 40 }}
+        rootStyle={{ top: 80 }}
       >
         <SettingsForm
           settings={settings}
@@ -744,7 +796,7 @@ const MainWorkspace = ({ project, onClose, onThemeColorChange }) => {
         width={600}
         open={repoManagerVisible}
         onClose={() => setRepoManagerVisible(false)}
-        rootStyle={{ top: 40 }}
+        rootStyle={{ top: 80 }}
       >
         <RemoteReposManager />
       </Drawer>

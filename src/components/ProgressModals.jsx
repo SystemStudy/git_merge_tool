@@ -444,6 +444,14 @@ export function CherryPickResultModal({ cherryPickResultModal, setCherryPickResu
       ellipsis: true,
     },
     {
+      title: '推送目标',
+      dataIndex: 'remote',
+      key: 'remote',
+      width: 180,
+      ellipsis: true,
+      render: (remote, record) => (remote ? `${remote}/${record.remoteBranch || record.targetBranch}` : '-'),
+    },
+    {
       title: '推送结果',
       dataIndex: 'success',
       key: 'success',
@@ -879,7 +887,7 @@ export function VersionDetectResultModal({ versionDetectResultModal, setVersionD
               <Card
                 key={index}
                 size="small"
-                title={<span><BranchesOutlined style={{ marginRight: 8 }} />{branchResult.targetBranch}</span>}
+                title={<span><BranchesOutlined style={{ marginRight: 8 }} />{branchResult.targetBranch}{data.tagPattern ? <span style={{ marginLeft: 8, color: '#999', fontWeight: 'normal', fontSize: 12 }}>匹配范围 {data.tagPattern}</span> : null}</span>}
                 style={{ marginBottom: 12 }}
               >
                 {branchResult.error ? (

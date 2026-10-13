@@ -4,7 +4,7 @@
 }
 
 .loading-container {
-  height: 100vh;
+  height: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -34,7 +34,9 @@
   padding: 16px;
   gap: 16px;
   overflow: hidden;
-  height: calc(100vh - 64px);
+  /* 多页签模式下内容区高度由 flex 布局自适应（页签栏占 40px，calc(100vh) 会溢出） */
+  flex: 1;
+  min-height: 0;
 }
 
 .commits-section {

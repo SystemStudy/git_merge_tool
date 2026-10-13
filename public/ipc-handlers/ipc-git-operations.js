@@ -3,6 +3,82 @@
  */
 const { formatTimestamp } = require('./utils');
 
+/**
+ * 读取本地分支配置的 upstream（远程仓库名 + 远程分支名）。
+ * 未配置 upstream（或分支不存在）时返回 null。
+ */
+async function getBranchUpstream(git, branch) {
+  // %(upstream:remoteref) 是远程分支的完整引用（如 refs/heads/develop），
+  // 取它而不是 upstream:short，避免本地分支名带前缀时解析歧义
+  const output = await git.raw([
+    'for-each-ref',
+    '--format=%(upstream:remotename)%00%(upstream:remoteref)',
+    `refs/heads/${branch}`
+  ]);
+  const line = output.split('\n').map((s) => s.trim()).filter(Boolean)[0];
+  if (!line) return null;
+  const [remote, remoteRef] = line.split('\0');
+  if (!remote || !remoteRef) return null;
+  return { remote, remoteBranch: remoteRef.replace(/^refs\/heads\//, '') };
+}
+
+/**
+ * 解析目标分支要推送到的远程仓库与远程分支名。
+ * 只依据本地分支的 upstream 配置：多个远程仓库可能存在同名分支（如都有 develop），
+ * 且本地分支名与远程分支名未必一致（拉取后本地常带前缀），按分支名探测远程会对不上。
+ * 未配置 upstream 时返回 no-upstream，由界面让用户从当前项目的远程仓库中手动选择。
+ * @param {{remote: string, remoteBranch?: string}} [override] 用户手动指定的推送目标
+ */
+async function resolveBranchRemote(git, branch, override) {
+  const remoteNames = (await git.getRemotes()).map((r) => r.name);
+  if (remoteNames.length === 0) {
+    return { ok: false, code: 'no-remote', remotes: [], error: '当前项目未配置任何远程仓库，无法确定推送目标' };
+  }
+
+  // 用户在界面上手动指定的远程仓库优先
+  if (override && override.remote) {
+    if (!remoteNames.includes(override.remote)) {
+      return {
+        ok: false,
+        code: 'unknown-remote',
+        remotes: remoteNames,
+        error: `远程仓库 ${override.remote} 不存在于当前项目`
+      };
+    }
+    return {
+      ok: true,
+      remote: override.remote,
+      remoteBranch: override.remoteBranch || branch,
+      source: 'manual',
+      remotes: remoteNames
+    };
+  }
+
+  let upstream = null;
+  try {
+    upstream = await getBranchUpstream(git, branch);
+  } catch (e) {
+    console.debug(`[resolveBranchRemote] 读取分支 ${branch} 的 upstream 失败: ${e.message}`);
+  }
+
+  if (!upstream || !remoteNames.includes(upstream.remote)) {
+    return {
+      ok: false,
+      code: 'no-upstream',
+      remotes: remoteNames,
+      error: `分支 ${branch} 未配置 upstream，无法自动识别所属远程仓库`
+    };
+  }
+
+  return {
+    ok: true,
+    remote: upstream.remote,
+    remoteBranch: upstream.remoteBranch,
+    source: 'upstream',
+    remotes: remoteNames
+  };
+}
+
 module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath }) {
   ipcMain.handle('git-get-branches', async () => {
     const timestamp = formatTimestamp();
@@ -314,47 +390,68 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath 
     }
   });
 
-  // 强制使用远程分支覆盖本地分支：fetch origin <branch> + reset --hard origin/<branch>
+  // 强制使用目标分支所属远程仓库覆盖本地分支：
+  // fetch <remote> <remoteBranch> + reset --hard <remote>/<remoteBranch>
+  // 目标分支的远程仓库按本地分支的 upstream 解析（不一定是 origin），让本地分支内容
+  // 与后续推送的目标仓库保持一致；调用方也可显式指定 remote/remoteBranch（用户手动选择）。
   // 用于 cherry-pick 推送 / 合并到已有远程分支 / 冲突检测 前同步目标分支，
   // 使本地分支严格等于远程最新，丢弃本地已提交但未推送的 commit。
-  ipcMain.handle('git-force-sync-branch', async (event, branch) => {
+  ipcMain.handle('git-force-sync-branch', async (event, branch, options) => {
     if (!getGit()) throw new Error('未打开项目');
 
-    // 预检远程分支是否存在，与 git-pull 保持一致的错误提示
-    let remoteExists = true;
-    try {
-      const remote = await getGit().raw(['ls-remote', '--heads', 'origin', branch]);
-      if (!remote || !remote.trim()) {
-        remoteExists = false;
-      }
-    } catch (e) {
-      console.debug(`[git-force-sync-branch] ls-remote 检查失败，继续尝试: ${e && e.message}`);
-    }
-    if (!remoteExists) {
-      console.debug(`[git-force-sync-branch] 远程分支不存在: origin/${branch}，跳过远程更新`);
-      // 仅尝试切换本地分支，不做 fetch 和 reset --hard
+    const git = getGit();
+
+    // 解析目标分支要推送到的远程仓库与远程分支名
+    const resolved = await resolveBranchRemote(git, branch, options);
+    if (!resolved.ok) {
+      console.debug(`[git-force-sync-branch] 无法确定分支 ${branch} 的推送目标(${resolved.code}): ${resolved.error}`);
+      // 保持「目标不可用时尽量不阻断本地流程」的既有行为：仅尝试切换本地分支，不做 fetch 和 reset --hard。
+      // 调用方按 success=false 决定是否跳过该分支（遴选推送会弹窗让用户指定或跳过）
       try {
-        await getGit().checkout(branch);
+        await git.checkout(branch);
       } catch (e) {
         console.debug(`[git-force-sync-branch] 本地分支也不存在: ${branch}，跳过切换`);
       }
-      return { success: true, remoteExists: false };
+      return {
+        success: false,
+        code: resolved.code,
+        remoteExists: false,
+        remotes: resolved.remotes,
+        remoteBranch: branch,
+        error: resolved.error
+      };
+    }
+    const remoteName = resolved.remote;
+    const remoteBranch = resolved.remoteBranch;
+
+    // 拉取远程分支引用
+    try {
+      await git.raw(['fetch', remoteName, remoteBranch]);
+    } catch (e) {
+      console.error(`[git-force-sync-branch] 从 ${remoteName} 拉取分支 ${remoteBranch} 失败: ${e.message}`);
+      return {
+        success: false,
+        code: 'fetch-failed',
+        remote: remoteName,
+        remoteBranch,
+        remoteExists: true,
+        // 带回远程仓库列表，便于调用方让用户重新指定推送目标
+        remotes: resolved.remotes,
+        error: `从 ${remoteName} 拉取分支 ${remoteBranch} 失败: ${e.message}`
+      };
     }
 
-    const git = getGit();
-    // 拉取远程分支引用
-    await git.raw(['fetch', 'origin', branch]);
-
-    // 切换到本地分支；若本地不存在则基于 origin/<branch> 创建跟踪分支
+    // 切换到本地分支；若本地不存在则基于 <remote>/<remoteBranch> 创建跟踪分支
     try {
       await git.checkout(branch);
     } catch (e) {
-      await git.checkoutBranch(branch, `origin/${branch}`);
+      await git.checkoutBranch(branch, `${remoteName}/${remoteBranch}`);
     }
 
     // 强制用远程分支覆盖本地分支
-    await git.raw(['reset', '--hard', `origin/${branch}`]);
-    return { success: true, remoteExists: true };
+    await git.raw(['reset', '--hard', `${remoteName}/${remoteBranch}`]);
+    console.debug(`[git-force-sync-branch] 已使用 ${remoteName}/${remoteBranch} 覆盖本地分支 ${branch}（来源: ${resolved.source}）`);
+    return { success: true, remoteExists: true, remote: remoteName, remoteBranch, remoteSource: resolved.source };
   });
 
   ipcMain.handle('git-checkout', async (event, branch) => {
@@ -421,21 +518,28 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath 
     return results;
   });
 
-  ipcMain.handle('git-push', async (event, branch) => {
+  // 推送分支到指定远程仓库；未指定时回退 origin。
+  // 调用方（如遴选推送）会传入目标分支所属的 remote 与远程分支名，避免无脑推 origin；
+  // 本地分支名与远程分支名不一致时使用 <本地分支>:<远程分支> 的 refspec 形式推送。
+  ipcMain.handle('git-push', async (event, branch, remote, remoteBranch) => {
     if (!getGit()) throw new Error('未打开项目');
+
+    const remoteName = remote || 'origin';
+    const targetBranch = remoteBranch || branch;
+    const refspec = targetBranch === branch ? branch : `${branch}:${targetBranch}`;
 
     const maxRetries = 2;
     let lastError = null;
     
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       try {
-        console.debug(`[git-push] 第 ${attempt} 次尝试推送分支 ${branch}`);
+        console.debug(`[git-push] 第 ${attempt} 次尝试推送分支 ${branch} 到 ${remoteName}/${targetBranch}`);
         
         // 使用 push 的数组参数形式，添加 --porcelain 获取标准化输出
-        await getGit().push(['origin', branch, '--porcelain']);
+        await getGit().push([remoteName, refspec, '--porcelain']);
         
-        console.debug(`[git-push] 推送成功: ${branch}`);
-        return { success: true };
+        console.debug(`[git-push] 推送成功: ${remoteName}/${targetBranch}`);
+        return { success: true, remote: remoteName, remoteBranch: targetBranch };
         
       } catch (error) {
         lastError = error;
@@ -469,7 +573,7 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath 
             `• Windows 凭证管理器中的凭证状态异常\n` +
             `• Git Credential Manager 进程被锁定\n\n` +
             `建议操作：\n` +
-            `1. 在命令行中手动执行一次 "git push origin ${branch}" 完成认证\n` +
+            `1. 在命令行中手动执行一次 "git push ${remoteName} ${refspec}" 完成认证\n` +
             `2. 或打开"控制面板 → 凭据管理器 → Windows 凭据"，删除相关的 Git 凭证\n` +
             `3. 或考虑改用 SSH 方式（git@host:path）替代 HTTPS 认证\n` +
             `4. 如果问题持续，尝试重启计算机清除锁定的进程句柄`
@@ -622,6 +726,22 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath 
 
     const status = await git.raw(['status', '--porcelain', '.']);
     return status.trim().length > 0;
+  });
+
+  // 列出处于未解决（unmerged）状态的文件。
+  // 有结果说明仓库正处于合并/cherry-pick/rebase 冲突中，此时 git stash 无法执行
+  // （git 会报 "needs merge" / "could not write index"），需要提示用户先处理冲突。
+  ipcMain.handle('git-get-unmerged-files', async () => {
+    if (!getGit()) throw new Error('未打开项目');
+    try {
+      const output = await getGit().raw(['diff', '--name-only', '--diff-filter=U']);
+      const files = output.trim().split('\n').map((s) => s.trim()).filter(Boolean);
+      console.debug(`[git-get-unmerged-files] 未解决冲突文件数: ${files.length}`);
+      return { success: true, files };
+    } catch (error) {
+      console.error(`[git-get-unmerged-files] 获取失败: ${error.message}`);
+      return { success: false, files: [], error: error.message };
+    }
   });
 
   // 检查当前分支相对于目标远程分支是否有新的提交

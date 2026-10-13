@@ -7,10 +7,47 @@ const { exec } = require('child_process');
 const { formatTimestamp } = require('./utils');
 const { transformInstanceofPatterns } = require('./instanceof-transform');
 
+// sp 系列分支的版本前缀偏移：stable/spN/… 对应 V5.0.(N + 11)，如 sp4 → V5.0.15、sp5 → V5.0.16
+const SP_BRANCH_PATTERN = /^stable\/sp(\d+)\//i;
+const SP_TO_MINOR_OFFSET = 11;
+// 其余按目录前缀显式指定的分支 → tag pattern（分支名统一转小写后比较）
+// 需要新增版本线时在这里加一行，如 'stable/v6.0/': 'V6.0.0.R.*'
+const BRANCH_PREFIX_TAG_PATTERNS = {
+  'stable/v5.5/': 'V5.5.0.R.*'
+};
+// 无法从分支名推导版本段的分支（如裸 smoke）退回通用前缀
+const TAG_PATTERN_FALLBACK = 'V5.*';
+
+/**
+ * 由目标分支名推导 tag 查询 pattern（含通配符，供 `git tag -l` / `git describe --match` 使用）。
+ * 按目录前缀匹配，同一目录下的 develop / smoke / bugfix 命中同一版本段。
+ * @param {string} targetBranch 目标分支名，如 'stable/sp5/develop'、'stable/v5.5/develop'
+ * @returns {string} 如 'V5.0.16*'、'V5.5.0.R.*'；无法推导时返回 'V5.*'
+ */
+function resolveTagPattern(targetBranch) {
+  if (typeof targetBranch !== 'string' || !targetBranch) return TAG_PATTERN_FALLBACK;
+
+  const matched = targetBranch.match(SP_BRANCH_PATTERN);
+  if (matched) {
+    const sp = Number(matched[1]);
+    return Number.isInteger(sp) && sp >= 1
+      ? `V5.0.${sp + SP_TO_MINOR_OFFSET}*`
+      : TAG_PATTERN_FALLBACK;
+  }
+
+  const normalized = targetBranch.toLowerCase();
+  for (const [prefix, pattern] of Object.entries(BRANCH_PREFIX_TAG_PATTERNS)) {
+    if (normalized.startsWith(prefix)) return pattern;
+  }
+
+  return TAG_PATTERN_FALLBACK;
+}
+
 module.exports = function registerGitVersionHandlers(ipcMain, { getGit, getProjectPath }) {
   ipcMain.handle('git-detect-version', async (event, targetBranch, commitMessage) => {
     const timestamp = formatTimestamp();
-    console.debug(`[${timestamp}] [git-detect-version] 检测版本: branch=${targetBranch}, message=${commitMessage}`);
+    const tagPattern = resolveTagPattern(targetBranch);
+    console.debug(`[${timestamp}] [git-detect-version] 检测版本: branch=${targetBranch}, pattern=${tagPattern}, message=${commitMessage}`);
 
     if (!getGit()) throw new Error('未打开项目');
 
@@ -37,7 +74,7 @@ module.exports = function registerGitVersionHandlers(ipcMain, { getGit, getProje
       for (const sha of matchingShas) {
         try {
           const tagOutput = await git.raw([
-            'tag', '--contains', sha, '-l', 'V5.*.R.*'
+            'tag', '--contains', sha, '-l', tagPattern
           ]);
           const tagNames = tagOutput.trim().split('\n').filter(Boolean);
 
@@ -62,11 +99,11 @@ module.exports = function registerGitVersionHandlers(ipcMain, { getGit, getProje
       allMatched.sort((a, b) => a.tagDate.localeCompare(b.tagDate));
       const matchedTag = allMatched.length > 0 ? allMatched[0] : null;
 
-      // 获取分支当前最新的 V5.*.R.* tag（从分支顶端往前找）
+      // 获取分支当前最新的匹配 tag（从分支顶端往前找）
       let latestTag = null;
       try {
         const latestTagOutput = await git.raw([
-          'describe', '--tags', '--match', 'V5.*.R.*', '--abbrev=0', branchRef
+          'describe', '--tags', '--match', tagPattern, '--abbrev=0', branchRef
         ]);
         const latestTagName = latestTagOutput.trim();
         const latestDateOutput = await git.raw([
@@ -81,7 +118,7 @@ module.exports = function registerGitVersionHandlers(ipcMain, { getGit, getProje
       }
 
       console.debug(`[${timestamp}] [git-detect-version] matchedTag: ${matchedTag?.tag}, latestTag: ${latestTag?.tag}`);
-      return { matchedTag, latestTag };
+      return { matchedTag, latestTag, tagPattern };
     } catch (error) {
       console.error(`[${timestamp}] [git-detect-version] 错误: ${error.message}`);
       throw error;

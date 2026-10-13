@@ -1,0 +1,122 @@
+.tab-bar {
+  height: 40px;
+  background: #ffffff;
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  flex-shrink: 0;
+  border-bottom: 1px solid #f0f0f0;
+  user-select: none;
+  /* Tooltip 浮层定位基准：让浮层渲染在页签栏内而非 body */
+  position: relative;
+}
+
+.tab-bar-tabs {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  /* 页签均分宽度、永不溢出，无需滚动条 */
+  overflow: hidden;
+}
+
+.tab-item {
+  height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px 0 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  color: #6b7280;
+  font-size: 13px;
+  white-space: nowrap;
+  /* 均分：一个占 100%、两个各 50%……宽度随页签数量自动计算 */
+  flex: 1 1 0;
+  min-width: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  transition: all 0.15s ease;
+}
+
+.tab-item:hover {
+  background: #f3f4f6;
+  color: #374151;
+}
+
+.tab-item-active {
+  background: #eef2ff;
+  border-color: var(--tab-active-color, #4f46e5);
+  color: var(--tab-active-color, #4f46e5);
+}
+
+.tab-item-active:hover {
+  background: #eef2ff;
+  color: var(--tab-active-color, #4f46e5);
+}
+
+.tab-icon {
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
+.tab-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+}
+
+.tab-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  font-size: 10px;
+  opacity: 0;
+  transition: opacity 0.15s ease, background-color 0.15s ease;
+  flex-shrink: 0;
+}
+
+.tab-item:hover .tab-close,
+.tab-item-active .tab-close {
+  opacity: 0.7;
+}
+
+.tab-close:hover {
+  opacity: 1 !important;
+  background: rgba(0, 0, 0, 0.12);
+  color: #111827;
+}
+
+.tab-item-active .tab-close:hover {
+  background: rgba(0, 0, 0, 0.15);
+  color: #111827;
+}
+
+/* 最右侧固定的加号按钮 */
+.tab-bar-add {
+  width: 28px;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  cursor: pointer;
+  color: #6b7280;
+  font-size: 14px;
+  flex-shrink: 0;
+  margin-left: 4px;
+  transition: all 0.15s ease;
+}
+
+.tab-bar-add:hover {
+  background: #f3f4f6;
+  color: var(--tab-active-color, #4f46e5);
+}

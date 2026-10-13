@@ -1,0 +1,106 @@
+.project-picker {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 24px;
+  background: #f8f9fc;
+  overflow: hidden;
+}
+
+.project-picker-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 20px;
+  flex-shrink: 0;
+}
+
+.project-picker-title {
+  margin-bottom: 4px !important;
+  color: #262626 !important;
+}
+
+.project-picker-title .anticon {
+  margin-right: 8px;
+  color: #4f46e5;
+}
+
+.project-picker-subtitle {
+  font-size: 13px;
+}
+
+.project-picker-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: #fff;
+  border-radius: 12px;
+  padding: 24px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
+}
+
+.project-picker-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 200px;
+}
+
+/* 项目卡片网格（与 WelcomePage 卡片样式保持一致的独立副本） */
+.picker-projects-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 16px;
+}
+
+.picker-project-card {
+  background: #ffffff;
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  padding: 16px;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 120px;
+}
+
+.picker-project-card:hover {
+  border-color: #4f46e5;
+  box-shadow: 0 4px 12px rgba(79, 70, 229, 0.15);
+  transform: translateY(-2px);
+}
+
+.picker-project-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.picker-project-card-name {
+  font-weight: 600;
+  font-size: 14px;
+  color: #1f2937;
+  word-break: break-all;
+}
+
+.picker-project-card-path {
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.picker-project-card-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-top: auto;
+}
+
+.picker-project-card-time {
+  font-size: 12px;
+}

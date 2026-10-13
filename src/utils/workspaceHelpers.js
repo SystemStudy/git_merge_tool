@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Button, Input, message } from 'antd';
+import { Modal, Button, Input, Select, message } from 'antd';
 import { CodeOutlined, BranchesOutlined, FileTextOutlined } from '@ant-design/icons';
 
 // 生成随机分支名后缀（a-z, 0-9）
@@ -13,30 +13,43 @@ export const generateRandomBranchSuffix = (length = 8) => {
 };
 
 /**
- * 将 commit hash 列表按提交时间升序排序（最早的在前）。
- * 批量 cherry-pick 必须从最早提交开始顺序应用：界面提交列表是倒序（最新在前），
+ * 将 commit hash 列表按「在界面提交列表中的显示位置」逆序排列（列表靠后的先执行）。
+ *
+ * 批量 cherry-pick 必须从最早的提交开始顺序应用：界面提交列表是最新在前，
  * 用户从上往下勾选时数组是越选越旧的逆序，直接应用会导致最新提交先被遴选，
  * 依赖旧提交的变更时可能产生错误结果或冲突。
- * 无法通过 findCommitByHash 找到或解析不出时间的 hash 保持原顺序附加在末尾，不丢失。
+ *
+ * 这里刻意不使用提交时间排序，只依据提交在当前列表中的位置：
+ * 不受 git log.date 配置（如 relative 导致时间解析失败）、提交时间相同、
+ * 分页与搜索多数据源等影响，界面看到什么顺序就按它的逆序执行。
+ *
+ * 不在列表中的 hash 保持原相对顺序附加在末尾，不丢失。
  * @param {string[]} hashes - commit hash 列表（如 selectedCommits）
- * @param {(hash: string) => {date?: string} | undefined} findCommitByHash - 提交查找函数
- * @returns {string[]} 按提交时间升序排序后的 hash 列表
+ * @param {Array<{hash: string}>} commitList - 当前界面显示的提交列表（顺序即显示顺序）
+ * @returns {string[]} 按列表位置逆序排列后的 hash 列表
  */
-export const sortCommitsByDateAsc = (hashes, findCommitByHash) => {
+export const sortCommitsByListOrderDesc = (hashes, commitList) => {
+  const indexOfHash = new Map();
+  (commitList || []).forEach((commit, index) => {
+    if (commit?.hash && !indexOfHash.has(commit.hash)) {
+      indexOfHash.set(commit.hash, index);
+    }
+  });
+
   const sortable = [];
   const fallback = [];
   for (const hash of hashes) {
-    const commit = findCommitByHash(hash);
-    const time = commit?.date ? new Date(commit.date).getTime() : NaN;
-    if (Number.isFinite(time)) {
-      sortable.push({ hash, time });
-    } else {
-      // 找不到提交对象或时间解析失败，交给 fallback 保持原相对顺序
+    const index = indexOfHash.get(hash);
+    if (index === undefined) {
+      // 不在当前列表中（如翻页/刷新后已被移除），保持原相对顺序
       fallback.push(hash);
+    } else {
+      sortable.push({ hash, index });
     }
   }
-  // Array.prototype.sort 是稳定排序，时间相同的提交保持原相对顺序
-  sortable.sort((a, b) => a.time - b.time);
+
+  // 列表越靠后（越旧）的越先执行
+  sortable.sort((a, b) => b.index - a.index);
   return [...sortable.map((item) => item.hash), ...fallback];
 };
 
@@ -276,6 +289,143 @@ export const getTargetBranches = (mergeType, settings, customBranchInputs) => {
     default:
       return [];
   }
+};
+
+/**
+ * 让用户为目标分支指定「远程仓库 + 该仓库上的分支名」。
+ * 多个远程仓库可能存在同名分支（如都叫 develop），且本地分支名与远程分支名未必一致，
+ * 因此不做推断，由用户自己填写。
+ * @param {{branch: string, remotes: string[], error?: string, initialTarget?: {remote: string, remoteBranch: string}}} params
+ *        error 有值时表示上一次填写失败，会作为提示展示并把分支名清空以便重新填写
+ * @returns {Promise<{remote: string, remoteBranch: string}|null>} 返回 null 表示用户选择跳过该分支
+ */
+export const promptRemoteRepoForBranch = ({ branch, remotes, error, initialTarget }) => {
+  return new Promise((resolve) => {
+    const options = (remotes || []).map((name) => ({ label: name, value: name }));
+    const lastRemote = initialTarget?.remote && options.some((o) => o.value === initialTarget.remote)
+      ? initialTarget.remote
+      : '';
+    // 只有一个远程仓库时没有歧义，直接预选；多个时留空强制用户主动选择，避免误点确认推错仓库
+    let selectedRemote = lastRemote || (options.length === 1 ? options[0].value : '');
+    // 上一次失败了就清空分支名，强制重新填写；首次默认沿用目标分支名（多数情况一致，可直接确认）
+    let remoteBranch = error ? '' : branch;
+
+    const { destroy } = Modal.confirm({
+      title: '请指定目标分支的推送目标',
+      width: 560,
+      styles: { body: { padding: '20px 24px' } },
+      content: (
+        <div>
+          <p style={error ? { color: '#cf1322' } : undefined}>
+            {error || `分支 ${branch} 未配置 upstream，无法自动识别所属远程仓库。`}
+          </p>
+          <div style={{ marginBottom: 8 }}>推送到哪个远程仓库：</div>
+          <Select
+            style={{ width: '100%', marginBottom: 16 }}
+            value={selectedRemote || undefined}
+            placeholder="请选择远程仓库"
+            onChange={(value) => { selectedRemote = value; }}
+            options={options}
+          />
+          <div style={{ marginBottom: 8 }}>该仓库上的分支名：</div>
+          <Input
+            defaultValue={remoteBranch}
+            placeholder="请填写所选远程仓库上真实存在的分支名，例如 develop"
+            onChange={(e) => { remoteBranch = e.target.value; }}
+          />
+          <div style={{ color: '#8c8c8c', fontSize: 12, marginTop: 4 }}>
+            注意：这里填的是「上面所选远程仓库」上的分支名，不一定等于目标分支名 {branch}
+          </div>
+        </div>
+      ),
+      footer: (
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
+          <Button onClick={() => { destroy(); resolve(null); }}>
+            跳过该分支
+          </Button>
+          <Button type="primary" onClick={() => {
+            const targetBranch = (remoteBranch || '').trim();
+            if (!selectedRemote) {
+              message.error('请选择远程仓库');
+              return;
+            }
+            if (!targetBranch) {
+              message.error('请填写该仓库上的分支名');
+              return;
+            }
+            destroy();
+            resolve({ remote: selectedRemote, remoteBranch: targetBranch });
+          }}>
+            确认
+          </Button>
+        </div>
+      ),
+      closable: false,
+      maskClosable: false
+    });
+  });
+};
+
+/**
+ * 操作前统一处理工作区改动：有未提交改动时自动 stash。
+ *
+ * 若仓库正处于未解决的合并冲突（unmerged paths），git 不允许 stash
+ * （会报 "needs merge" / "could not write index"），此时中止操作并给出明确提示，
+ * 不再把晦涩的 git 原文抛给用户。
+ * @param {string} stashMessage - stash 记录的信息
+ * @returns {Promise<{ok: boolean, stashed: boolean}>} ok=false 表示应中止当前操作
+ */
+export const stashUncommittedChangesIfNeeded = async (stashMessage) => {
+  const hasUncommitted = await window.electronAPI.git.hasUncommittedChanges();
+  if (!hasUncommitted) {
+    return { ok: true, stashed: false };
+  }
+
+  const unmergedResult = await window.electronAPI.git.getUnmergedFiles();
+  const files = unmergedResult?.files || [];
+  if (files.length > 0) {
+    console.error('[stashUncommittedChangesIfNeeded] 仓库存在未解决的合并冲突，中止操作。冲突文件:', files);
+    await new Promise((resolve) => {
+      Modal.error({
+        title: '无法继续：仓库存在未解决的合并冲突',
+        width: 640,
+        styles: { body: { padding: '20px 24px' } },
+        content: (
+          <div>
+            <p>有 {files.length} 个文件处于未解决的合并冲突状态，此时无法自动暂存改动（git 不允许）。</p>
+            <div style={{
+              maxHeight: 200,
+              overflowY: 'auto',
+              border: '1px solid #d9d9d9',
+              borderRadius: 4,
+              padding: 8,
+              backgroundColor: '#fafafa',
+              marginBottom: 12
+            }}>
+              {files.slice(0, 50).map((file) => (
+                <div key={file} style={{ fontSize: 12, marginBottom: 4, wordBreak: 'break-all' }}>{file}</div>
+              ))}
+              {files.length > 50 && (
+                <div style={{ fontSize: 12, color: '#666' }}>... 还有 {files.length - 50} 个文件</div>
+              )}
+            </div>
+            <p style={{ marginBottom: 0 }}>
+              请先解决这些冲突，或在命令行执行 <code>git merge --abort</code> 放弃本次合并，然后重新操作。
+            </p>
+          </div>
+        ),
+        okText: '知道了',
+        onOk: () => resolve(),
+        afterClose: () => resolve()
+      });
+    });
+    return { ok: false, stashed: false };
+  }
+
+  console.log(`[stashUncommittedChangesIfNeeded] 检测到未提交的更改，自动 stash: ${stashMessage}`);
+  await window.electronAPI.git.stashCreate(stashMessage);
+  message.info('已自动暂存未提交的更改');
+  return { ok: true, stashed: true };
 };
 
 // 验证自定义分支是否存在，返回 { valid: string[], invalid: string[] }

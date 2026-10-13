@@ -137,16 +137,33 @@ function createWindow() {
   });
 }
 
+// 创建绑定到指定项目路径的 simple-git 实例（各模块共用的超时与环境配置）
+function createGitInstance(projectPath) {
+  return simpleGit(projectPath, {
+    config: [],
+    timeout: {
+      block: 60000,
+    },
+    spawnOptions: {
+      env: {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: '0',
+        GIT_ASKPASS: '',
+      }
+    }
+  });
+}
+
 // 打开项目
 async function openProject(projectPath) {
   const timestamp = formatTimestamp();
   console.debug(`[${timestamp}] [openProject] 开始打开项目: ${projectPath}`);
-  
+
   try {
     // 检查是否为Git仓库
     console.debug(`[${timestamp}] [openProject] 检查是否为Git仓库...`);
     const isGitRepo = await checkGitRepository(projectPath);
-    
+
     if (!isGitRepo) {
       console.error(`[${timestamp}] [openProject] 错误: 选中的目录不是Git仓库`);
       dialog.showErrorBox('错误', '选中的目录不是Git仓库');
@@ -155,19 +172,7 @@ async function openProject(projectPath) {
 
     // 初始化Git
     console.debug(`[${timestamp}] [openProject] 初始化Git仓库...`);
-    currentGit = simpleGit(projectPath, {
-      config: [],
-      timeout: {
-        block: 60000,
-      },
-      spawnOptions: {
-        env: {
-          ...process.env,
-          GIT_TERMINAL_PROMPT: '0',
-          GIT_ASKPASS: '',
-        }
-      }
-    });
+    currentGit = createGitInstance(projectPath);
     currentProjectPath = projectPath;
 
     // 获取项目信息
@@ -191,6 +196,31 @@ async function openProject(projectPath) {
   } catch (error) {
     console.error(`[${timestamp}] [openProject] 打开项目失败:`, error);
     dialog.showErrorBox('错误', `打开项目失败: ${error.message}`);
+    return { success: false, error: error.message };
+  }
+}
+
+// 切换当前激活项目（多页签模式下切换页签时调用）
+// 与 openProject 的区别：不发送 project-opened 事件、不更新最近项目列表、不弹错误框
+async function setActiveProject(projectPath) {
+  const timestamp = formatTimestamp();
+  console.debug(`[${timestamp}] [setActiveProject] 切换激活项目: ${projectPath}`);
+
+  try {
+    // 项目已在本会话中打开过，通常无需重新校验；
+    // 仍做一次轻量校验，防止项目目录在页签存活期间被删除导致后续操作指向无效路径
+    const isGitRepo = await checkGitRepository(projectPath);
+    if (!isGitRepo) {
+      console.error(`[${timestamp}] [setActiveProject] 错误: 项目目录已不可用`);
+      return { success: false, error: '项目目录已不可用' };
+    }
+
+    currentGit = createGitInstance(projectPath);
+    currentProjectPath = projectPath;
+    console.debug(`[${timestamp}] [setActiveProject] 激活项目切换完成`);
+    return { success: true };
+  } catch (error) {
+    console.error(`[${timestamp}] [setActiveProject] 切换激活项目失败:`, error);
     return { success: false, error: error.message };
   }
 }
@@ -264,7 +294,8 @@ function setupIpcHandlers() {
     projectStore,
     getProjectPath,
     getLogFilePath,
-    openProject
+    openProject,
+    setActiveProject
   });
   registerRemoteRepoHandlers(ipcMain, { getGit });
   registerVersionJsonHandlers(ipcMain, { getGit, getProjectPath });

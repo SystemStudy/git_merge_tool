@@ -8,7 +8,7 @@ const archiver = require('archiver');
 const { exec } = require('child_process');
 const { formatTimestamp } = require('./utils');
 
-module.exports = function registerSystemHandlers(ipcMain, { mainWindow, store, projectStore, getProjectPath, getLogFilePath, openProject }) {
+module.exports = function registerSystemHandlers(ipcMain, { mainWindow, store, projectStore, getProjectPath, getLogFilePath, openProject, setActiveProject }) {
   // 窗口控制 — 最小化
   ipcMain.handle('window-minimize', () => {
     if (mainWindow) mainWindow.minimize();
@@ -62,6 +62,11 @@ module.exports = function registerSystemHandlers(ipcMain, { mainWindow, store, p
   // 打开项目
   ipcMain.handle('open-project', async (event, projectPath) => {
     return await openProject(projectPath);
+  });
+
+  // 切换当前激活项目（多页签模式：切换页签时同步主进程 git 上下文）
+  ipcMain.handle('set-active-project', async (event, projectPath) => {
+    return await setActiveProject(projectPath);
   });
 
   // 获取设置
