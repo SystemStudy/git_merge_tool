@@ -8,17 +8,19 @@
  *   推送，由渲染进程提示"已是最新"或"无法访问更新服务器"。
  *
  * 更新源地址：环境变量 GIT_TOOL_UPDATE_URL > 开发环境 localhost:8899 > 生产环境
- * 更新通道：设置 updateChannel=beta 走 beta（latest-beta.yml），否则走 stable（latest.yml）
+ * 只发布正式版：固定走 latest 通道（latest.yml），不再支持 beta 预览通道。
  */
-const { ipcMain, app } = require('electron');
+const { app } = require('electron');
 const { autoUpdater, CancellationToken } = require('electron-updater');
 const isDev = require('electron-is-dev');
 
 const DEV_UPDATE_URL = 'http://localhost:8899';
 const PROD_UPDATE_URL = 'https://mkenv.ywork.me/mkenv/gitMergeVersion/';
 
+/** 唯一通道：正式版 */
+const UPDATE_CHANNEL = 'latest';
+
 let getWindow = () => null;
-let store = null;
 
 // 静默检查进行中标记：期间无更新/出错不向渲染进程推送（避免打扰用户）
 let silentCheckInProgress = false;
@@ -41,14 +43,9 @@ function resolveFeedUrl() {
   return isDev ? DEV_UPDATE_URL : PROD_UPDATE_URL;
 }
 
-function resolveChannel() {
-  const settings = (store && store.get('settings')) || {};
-  return settings.updateChannel === 'beta' ? 'beta' : 'latest';
-}
-
-// 刷新更新源配置（每次检查前调用，保证设置中修改通道后立即生效）
+// 刷新更新源配置
 function refreshFeedConfig() {
-  autoUpdater.setFeedURL({ provider: 'generic', url: resolveFeedUrl(), channel: resolveChannel() });
+  autoUpdater.setFeedURL({ provider: 'generic', url: resolveFeedUrl(), channel: UPDATE_CHANNEL });
 }
 
 function initAutoUpdater() {
@@ -77,7 +74,6 @@ function initAutoUpdater() {
       currentVersion: app.getVersion(),
       releaseDate: info.releaseDate || null,
       releaseNotes: info.releaseNotes || null,
-      channel: resolveChannel(),
     });
   });
 
@@ -124,7 +120,7 @@ async function checkForUpdatesSilently() {
   silentCheckInProgress = true;
   try {
     refreshFeedConfig();
-    console.debug(`[${new Date().toISOString()}] [autoUpdater] 静默检查更新: feed=${resolveFeedUrl()}, channel=${resolveChannel()}`);
+    console.debug(`[${new Date().toISOString()}] [autoUpdater] 静默检查更新: feed=${resolveFeedUrl()}`);
     await autoUpdater.checkForUpdates();
   } catch (error) {
     console.error(`[${new Date().toISOString()}] [autoUpdater] 静默检查更新失败（下次启动重试）: ${error.message || error}`);
@@ -134,9 +130,8 @@ async function checkForUpdatesSilently() {
   }
 }
 
-module.exports = function registerUpdaterHandlers(ipcMainRef, { getWindow: getWindowRef, store: storeRef }) {
+module.exports = function registerUpdaterHandlers(ipcMainRef, { getWindow: getWindowRef }) {
   getWindow = getWindowRef;
-  store = storeRef;
   initAutoUpdater();
 
   // 手动检查更新（设置中"检查更新"按钮）：结果通过 update:status 事件推送
@@ -190,7 +185,7 @@ module.exports = function registerUpdaterHandlers(ipcMainRef, { getWindow: getWi
   ipcMainRef.handle('app:get-update-info', () => ({
     currentVersion: app.getVersion(),
     feedUrl: resolveFeedUrl(),
-    channel: resolveChannel(),
+    channel: UPDATE_CHANNEL,
     isDev,
   }));
 

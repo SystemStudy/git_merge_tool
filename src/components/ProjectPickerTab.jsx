@@ -8,14 +8,17 @@ import {
   Spin,
   Input,
   Popconfirm,
+  Drawer,
   message
 } from 'antd';
 import {
   FolderOpenOutlined,
   HistoryOutlined,
   SearchOutlined,
-  DeleteOutlined
+  DeleteOutlined,
+  SettingOutlined
 } from '@ant-design/icons';
+import SettingsForm from './SettingsForm';
 import './ProjectPickerTab.css';
 
 const { Title, Text } = Typography;
@@ -24,13 +27,17 @@ const { Title, Text } = Typography;
  * 新建页签（空白页签）：显示最近项目中“还未打开”的项目
  * 点击某个项目后，该页签会变成对应项目的工作区页签
  */
-const ProjectPickerTab = ({ openedPaths, onOpenProject, onSelectDirectory, loading }) => {
+const ProjectPickerTab = ({ openedPaths, onOpenProject, onSelectDirectory, loading, onThemeColorChange }) => {
   const [recentProjects, setRecentProjects] = useState([]);
   const [projectsLoading, setProjectsLoading] = useState(true);
   const [searchText, setSearchText] = useState('');
+  // 应用设置抽屉（页签打开后主界面没有设置入口，这里补一个）
+  const [settingsVisible, setSettingsVisible] = useState(false);
+  const [settings, setSettings] = useState({});
 
   useEffect(() => {
     loadRecentProjects();
+    loadSettings();
   }, []);
 
   const loadRecentProjects = async () => {
@@ -42,6 +49,26 @@ const ProjectPickerTab = ({ openedPaths, onOpenProject, onSelectDirectory, loadi
       console.error('加载最近项目失败:', error);
     } finally {
       setProjectsLoading(false);
+    }
+  };
+
+  const loadSettings = async () => {
+    try {
+      const stored = await window.electronAPI.settings.get();
+      setSettings(stored || {});
+    } catch (error) {
+      console.error('加载设置失败:', error);
+    }
+  };
+
+  const handleSaveSettings = async (newSettings) => {
+    try {
+      await window.electronAPI.settings.save(newSettings);
+      setSettings(newSettings);
+      message.success('设置已保存');
+      setSettingsVisible(false);
+    } catch (error) {
+      message.error('保存设置失败: ' + error.message);
     }
   };
 
@@ -104,6 +131,12 @@ const ProjectPickerTab = ({ openedPaths, onOpenProject, onSelectDirectory, loadi
             allowClear
             style={{ width: 220 }}
           />
+          <Button
+            icon={<SettingOutlined />}
+            onClick={() => setSettingsVisible(true)}
+          >
+            应用设置
+          </Button>
           <Button
             type="primary"
             icon={<FolderOpenOutlined />}
@@ -171,6 +204,23 @@ const ProjectPickerTab = ({ openedPaths, onOpenProject, onSelectDirectory, loadi
           )}
         </Spin>
       </div>
+
+      {/* 应用设置抽屉（与首页 WelcomePage 的设置入口一致） */}
+      <Drawer
+        title="应用设置"
+        placement="right"
+        width={600}
+        open={settingsVisible}
+        onClose={() => setSettingsVisible(false)}
+        rootStyle={{ top: 40 }}
+      >
+        <SettingsForm
+          settings={settings}
+          onSave={handleSaveSettings}
+          onThemeColorChange={onThemeColorChange}
+          onSettingsChange={setSettings}
+        />
+      </Drawer>
     </div>
   );
 };

@@ -45,17 +45,11 @@ npm run electron-dev
 ### 生产构建
 
 ```bash
-# 构建 Windows 安装包（NSIS，正式版通道）
+# 构建 Windows 安装包（NSIS，正式版）
 npm run electron-build-win
 
-# 构建 Windows 安装包（测试版通道，生成 latest-beta.yml）
-npm run electron-build-win-beta
-
-# 构建 macOS 应用（DMG + ZIP，正式版通道）
+# 构建 macOS 应用（DMG + ZIP，正式版）
 npm run electron-build-mac
-
-# 构建 macOS 应用（DMG + ZIP，测试版通道）
-npm run electron-build-mac-beta
 
 # 构建所有平台
 npm run electron-pack
@@ -77,7 +71,7 @@ npm run update-server
 
 - 应用启动后约 8 秒静默检查更新；发现新版本会弹窗提示，网络不可达时静默忽略（下次启动再检查）
 - 设置抽屉 → "检查更新"按钮可手动检查（网络不可达时会提示）
-- 更新通道：正式版（stable，默认）/ 测试版（beta），可在设置中切换
+- 只发布正式版：固定走 latest 通道（`latest.yml`），不提供测试版通道
 - 生产更新源：`https://mkenv.ywork.me/mkenv/gitMergeVersion/`（构建产物需手动上传）
 - 开发环境使用本地更新源：先 `npm run electron-build-win` 构建，再 `npm run update-server`（localhost:8899）
 

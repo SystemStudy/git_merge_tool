@@ -166,9 +166,7 @@ const UpdateManager = () => {
         maskClosable={false}
       >
         <p>
-          发现新版本 <b>v{versionInfo?.version}</b>
-          {versionInfo?.channel === 'beta' ? '（测试版通道）' : '（正式版通道）'}
-          ，当前版本 v{versionInfo?.currentVersion}。
+          发现新版本 <b>v{versionInfo?.version}</b>，当前版本 v{versionInfo?.currentVersion}。
         </p>
         {versionInfo?.releaseNotes && (
           <div style={{ marginBottom: 12 }}>

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Form, Input, Button, Alert, Tabs, message, Divider, Checkbox } from 'antd';
-import { ExportOutlined, DownloadOutlined } from '@ant-design/icons';
+import { Form, Input, Button, Alert, Tabs, message, Divider, Space } from 'antd';
+import { ExportOutlined, DownloadOutlined, ImportOutlined } from '@ant-design/icons';
+import AgentSettingsPanel from './AgentSettingsPanel';
 
 
 const THEME_COLORS = [
@@ -16,6 +17,8 @@ const SettingsForm = ({ settings, onSave, onThemeColorChange, onSettingsChange }
   const [form] = Form.useForm();
   const [testResult, setTestResult] = useState(null);
   const [themeColor, setThemeColor] = useState(settings.themeColor || '#4F46E5');
+  // AI 附加要求不在 Form 字段里，随底部「保存设置」一起提交
+  const [aiConflictPrompt, setAiConflictPrompt] = useState(settings.aiConflictPrompt || '');
 
   const handleTestToken = async () => {
     const values = form.getFieldsValue();
@@ -68,13 +71,11 @@ const SettingsForm = ({ settings, onSave, onThemeColorChange, onSettingsChange }
   };
 
   const handleFinish = (values) => {
-    // updateChannelBeta 为复选框值，转换为原有 updateChannel 存储语义（'stable'/'beta'）
-    const { updateChannelBeta, ...rest } = values;
     const newSettings = {
       ...settings,
-      ...rest,
+      ...values,
       themeColor,
-      updateChannel: updateChannelBeta ? 'beta' : 'stable',
+      aiConflictPrompt,
     };
     onSave(newSettings);
   };
@@ -84,6 +85,42 @@ const SettingsForm = ({ settings, onSave, onThemeColorChange, onSettingsChange }
       await window.electronAPI.update.check();
     } catch (error) {
       message.error('检查更新失败: ' + (error.message || error));
+    }
+  };
+
+  // 导入分支配置：只填入表单，不落库（需用户点「保存设置」）
+  const handleImportBranches = async () => {
+    try {
+      const result = await window.electronAPI.branchConfig.importConfig();
+      if (!result || result.canceled) return;
+      if (!result.success) {
+        message.error('导入失败: ' + (result.error || '未知错误'));
+        return;
+      }
+      form.setFieldsValue({
+        testBranches: result.config.testBranches,
+        releaseBranches: result.config.releaseBranches,
+        bugTestBranches: result.config.bugTestBranches,
+      });
+      message.success('已导入到表单，请点底部「保存设置」使其生效');
+    } catch (error) {
+      message.error('导入失败: ' + error.message);
+    }
+  };
+
+  // 导出分支配置：导出当前表单里的内容（未保存的修改也会一并导出）
+  const handleExportBranches = async () => {
+    try {
+      const values = form.getFieldsValue(['testBranches', 'releaseBranches', 'bugTestBranches']);
+      const result = await window.electronAPI.branchConfig.exportConfig(values);
+      if (!result || result.canceled) return;
+      if (result.success) {
+        message.success(`已导出到 ${result.path}`);
+      } else {
+        message.error('导出失败: ' + (result.error || '未知错误'));
+      }
+    } catch (error) {
+      message.error('导出失败: ' + error.message);
     }
   };
 
@@ -171,15 +208,6 @@ const SettingsForm = ({ settings, onSave, onThemeColorChange, onSettingsChange }
 
               <Divider />
 
-              <Form.Item
-                label="更新通道"
-                name="updateChannelBeta"
-                valuePropName="checked"
-                initialValue={settings.updateChannel === 'beta'}
-              >
-                <Checkbox>是否更新预览版(beta)</Checkbox>
-              </Form.Item>
-
               <Form.Item label="检查更新">
                 <Button icon={<DownloadOutlined />} onClick={handleCheckUpdate}>
                   检查更新
@@ -193,6 +221,20 @@ const SettingsForm = ({ settings, onSave, onThemeColorChange, onSettingsChange }
           label: '分支配置',
           children: (
             <>
+              <div style={{ marginBottom: 16 }}>
+                <Space wrap>
+                  <Button icon={<ImportOutlined />} onClick={handleImportBranches}>
+                    导入分支配置
+                  </Button>
+                  <Button icon={<ExportOutlined />} onClick={handleExportBranches}>
+                    导出分支配置
+                  </Button>
+                </Space>
+                <div style={{ marginTop: 6, fontSize: 12, color: '#8c8c8c' }}>
+                  导入只会填入下面的输入框，需点击底部「保存设置」后才会生效。
+                </div>
+              </div>
+
               <Form.Item
                 label="需求提测目标分支 (每行一个)"
                 name="testBranches"
@@ -212,6 +254,16 @@ const SettingsForm = ({ settings, onSave, onThemeColorChange, onSettingsChange }
                 <Input.TextArea rows={4} />
               </Form.Item>
             </>
+          ),
+        },
+        {
+          key: 'agent',
+          label: 'Agent代理',
+          children: (
+            <AgentSettingsPanel
+              aiPrompt={aiConflictPrompt}
+              onAiPromptChange={setAiConflictPrompt}
+            />
           ),
         }
       ]} />

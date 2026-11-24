@@ -9,6 +9,7 @@ import {
   generateRandomBranchSuffix,
   showMergeBranchConflictDialog,
   validateCustomBranches,
+  resolveBranchTargetForBranch,
   extractIssueNumber,
   generateBranchName,
   ensureAuthorEmailCompliance,
@@ -186,12 +187,37 @@ export const useCreateMergeBranch = ({
           status: `Cherry-pick ${currentOp}/${totalOperations}: ${targetBranch}`
         }));
 
+        // custom（指定分支）模式：解析该分支所属远程仓库（upstream → 远程跟踪引用）；
+        // 其他模式（提测/Bug提测/入库）的目标分支必定在 origin，无需解析。
+        let target = { remote: 'origin', remoteBranch: targetBranch };
+        if (mergeType === 'custom') {
+          const resolvedTarget = await resolveBranchTargetForBranch(targetBranch, 'handleCreateMergeBranch');
+          if (!resolvedTarget) {
+            console.log(`[${opTimestamp}] [handleCreateMergeBranch] 用户跳过目标分支 ${targetBranch}: 未选择远程仓库`);
+            results.push({
+              success: false,
+              targetBranch,
+              mergeBranch: null,
+              error: '已跳过：未选择远程仓库'
+            });
+            continue;
+          }
+          target = resolvedTarget;
+          // 自定义分支可能属于非 origin 的远程仓库，先更新该远程分支引用，
+          // 保证后续基于最新的远程分支创建合并分支
+          try {
+            await window.electronAPI.git.fetchBranch(target.remoteBranch, target.remote);
+          } catch (e) {
+            console.warn(`[handleCreateMergeBranch] 拉取 ${target.remote}/${target.remoteBranch} 失败: ${e.message}`);
+          }
+        }
+
         // 使用新的分支命名格式
         const mergeBranchName = generateBranchName(targetBranch, issueNumber, username);
         let actualBranchName = mergeBranchName; // 实际使用的分支名，冲突时可能使用已有分支
 
         console.log(`[${opTimestamp}] [handleCreateMergeBranch] 检查远程分支冲突: ${mergeBranchName}`);
-        const conflictCheck = await window.electronAPI.git.checkBranchNameConflict(mergeBranchName);
+        const conflictCheck = await window.electronAPI.git.checkBranchNameConflict(mergeBranchName, target.remote);
 
         let isExistingRemoteBranch = false;
 
@@ -210,15 +236,15 @@ export const useCreateMergeBranch = ({
               ...prev,
               status: `强制同步已有分支(以远程覆盖本地): ${actualBranchName}`
             }));
-            // 合并分支与其 MR 都属于本项目（origin），这里显式指定 origin，不依赖本地 upstream
-            const syncResult = await window.electronAPI.git.forceSyncBranch(actualBranchName, { remote: 'origin' });
+            // 合并分支与其 MR 都属于目标分支所在的远程仓库，这里显式使用解析出的 remote
+            const syncResult = await window.electronAPI.git.forceSyncBranch(actualBranchName, { remote: target.remote });
             if (syncResult.success === false) {
               console.log(`[handleCreateMergeBranch] 未能同步远程分支 ${actualBranchName}: ${syncResult.error}，继续使用本地分支`);
             } else {
               console.log(`[${opTimestamp}] [handleCreateMergeBranch] 已从 ${syncResult.remote}/${syncResult.remoteBranch} 强制同步已有分支至远程最新: ${actualBranchName}`);
             }
             // 复用已有分支同样会在本地占用该分支（forceSyncBranch 会 checkout 本地分支，
-            // 本地不存在时基于 origin/<branch> 创建），因此要与新建分支走同一套本地清理：
+            // 本地不存在时基于 <remote>/<branch> 创建），因此要与新建分支走同一套本地清理：
             // 记入 createdBranches，结束后由 finally 统一删除本地分支（内容已推送到远程，不影响 MR）。
             // 放在同步成功之后记录：若同步本身抛错，则不删除可能本就存在的本地分支，避免误删本地提交
             if (!createdBranches.includes(actualBranchName)) {
@@ -231,7 +257,7 @@ export const useCreateMergeBranch = ({
               ...prev,
               status: `删除远程分支: ${conflictCheck.conflictingBranch}`
             }));
-            const deleteResult = await window.electronAPI.git.deleteRemoteBranch(conflictCheck.conflictingBranch);
+            const deleteResult = await window.electronAPI.git.deleteRemoteBranch(conflictCheck.conflictingBranch, target.remote);
             if (!deleteResult.success) {
               message.error(`删除远程分支失败: ${deleteResult.error}`);
               throw new Error(`删除远程分支失败: ${deleteResult.error}`);
@@ -248,7 +274,7 @@ export const useCreateMergeBranch = ({
             let newConflictCheck;
             do {
               newBranchName = `${mergeBranchName}.${generateRandomBranchSuffix()}`;
-              newConflictCheck = await window.electronAPI.git.checkBranchNameConflict(newBranchName);
+              newConflictCheck = await window.electronAPI.git.checkBranchNameConflict(newBranchName, target.remote);
             } while (newConflictCheck.conflict);
             actualBranchName = newBranchName;
             console.log(`[${opTimestamp}] [handleCreateMergeBranch] 已生成新分支名: ${actualBranchName}`);
@@ -278,7 +304,7 @@ export const useCreateMergeBranch = ({
           }));
 
           try {
-            await window.electronAPI.git.createBranch(actualBranchName, `origin/${targetBranch}`);
+            await window.electronAPI.git.createBranch(actualBranchName, `${target.remote}/${target.remoteBranch}`);
             // 记录创建的本地分支
             createdBranches.push(actualBranchName);
             console.log(`[${opTimestamp}] [handleCreateMergeBranch] 记录创建的本地分支: ${actualBranchName}`);
@@ -343,7 +369,8 @@ export const useCreateMergeBranch = ({
               targetBranch,
               mergeBranchName: actualBranchName,
               intendedBranchName: mergeBranchName,
-              index: i
+              index: i,
+              target
             });
             console.log(`[${opTimestamp}] [handleCreateMergeBranch] 第 ${currentOp}/${totalOperations} 个目标分支 cherry-pick 完成`);
           },
@@ -372,44 +399,54 @@ export const useCreateMergeBranch = ({
       if (hasLocalWork) {
         console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] ========== 第二阶段：推送和创建合并请求 ==========`);
 
-      // 获取远程URL并提取项目路径（只需获取一次）
-      const remoteUrl = await window.electronAPI.git.getRemoteUrl();
-      console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 远程URL: ${remoteUrl}`);
-      
-      let projectPath = '';
-      if (remoteUrl) {
-        const urlMatch = remoteUrl.match(/(?:https?:\/\/[^/]+\/|git@[^:]+:)(.+?)(?:\.git)?$/);
-        if (urlMatch) {
-          projectPath = urlMatch[1];
+      // 按远程仓库缓存项目路径与 GitLab 项目 ID。
+      // custom（指定分支）模式下不同目标分支可能属于不同远程仓库，MR 必须创建在目标分支所在的仓库上。
+      const projectInfoCache = new Map();
+      const resolveProjectInfo = async (remoteName) => {
+        const targetRemote = remoteName || 'origin';
+        if (projectInfoCache.has(targetRemote)) {
+          return projectInfoCache.get(targetRemote);
         }
-      }
-      
-      if (!projectPath) {
-        console.error(`[${new Date().toISOString()}] [handleCreateMergeBranch] 无法从远程URL提取项目路径`);
-        throw new Error('无法获取项目路径，请检查远程仓库配置');
-      }
-      
-      console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 项目路径: ${projectPath}`);
 
-      // 通过 GitLab API 获取项目的数字 ID
+        const remoteUrl = await window.electronAPI.git.getRemoteUrl(targetRemote);
+        console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 远程仓库 ${targetRemote} 的URL: ${remoteUrl}`);
+
+        let projectPath = '';
+        if (remoteUrl) {
+          const urlMatch = remoteUrl.match(/(?:https?:\/\/[^/]+\/|git@[^:]+:)(.+?)(?:\.git)?$/);
+          if (urlMatch) {
+            projectPath = urlMatch[1];
+          }
+        }
+
+        if (!projectPath) {
+          console.error(`[${new Date().toISOString()}] [handleCreateMergeBranch] 无法从远程仓库 ${targetRemote} 的URL提取项目路径`);
+          throw new Error(`无法从远程仓库 ${targetRemote} 获取项目路径，请检查远程仓库配置`);
+        }
+
+        const projectIdResult = await window.electronAPI.gitlab.getProjectId(
+          settings.gitlabServerUrl,
+          settings.gitlabAccessToken,
+          projectPath
+        );
+
+        if (!projectIdResult.success) {
+          console.error(`[${new Date().toISOString()}] [handleCreateMergeBranch] 获取项目ID失败(${targetRemote}):`, projectIdResult.error);
+          throw new Error(`获取项目ID失败(${targetRemote}): ${projectIdResult.error}`);
+        }
+
+        const info = { projectPath, projectId: projectIdResult.projectId };
+        console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 远程仓库 ${targetRemote} → 项目路径 ${projectPath}，项目ID ${info.projectId}`);
+        projectInfoCache.set(targetRemote, info);
+        return info;
+      };
+
+      // 先解析第一个目标分支所在仓库的项目信息，尽早暴露 GitLab 配置问题
       setMergeProgress(prev => ({
         ...prev,
         status: '正在获取项目信息...'
       }));
-
-      const projectIdResult = await window.electronAPI.gitlab.getProjectId(
-        settings.gitlabServerUrl,
-        settings.gitlabAccessToken,
-        projectPath
-      );
-
-      if (!projectIdResult.success) {
-        console.error(`[${new Date().toISOString()}] [handleCreateMergeBranch] 获取项目ID失败:`, projectIdResult.error);
-        throw new Error(`获取项目ID失败: ${projectIdResult.error}`);
-      }
-
-      const projectId = projectIdResult.projectId;
-      console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 项目数字ID: ${projectId}`);
+      await resolveProjectInfo(branchInfos[0]?.target?.remote || 'origin');
 
       setMergeProgress(prev => ({
         ...prev,
@@ -421,7 +458,8 @@ export const useCreateMergeBranch = ({
       }));
 
       for (let i = 0; i < branchInfos.length; i++) {
-        const { targetBranch, mergeBranchName } = branchInfos[i];
+        const { targetBranch, mergeBranchName, target } = branchInfos[i];
+        const remoteTarget = target || { remote: 'origin', remoteBranch: targetBranch };
         const currentOp = i + 1;
         const opTimestamp = new Date().toISOString();
         
@@ -433,7 +471,7 @@ export const useCreateMergeBranch = ({
           status: `推送 ${currentOp}/${totalOperations}: ${mergeBranchName}`
         }));
 
-        await window.electronAPI.git.push(mergeBranchName);
+        await window.electronAPI.git.push(mergeBranchName, remoteTarget.remote, mergeBranchName);
 
         setMergeProgress(prev => ({
           ...prev,
@@ -446,12 +484,15 @@ export const useCreateMergeBranch = ({
         let existingMr = false;
         let mrError = null;
 
+        // 按目标分支所在的远程仓库解析 GitLab 项目（custom 模式下不同分支可能属于不同仓库）
+        const { projectPath, projectId } = await resolveProjectInfo(remoteTarget.remote);
+
         const existingMrResult = await window.electronAPI.gitlab.getMergeRequests(
           settings.gitlabServerUrl,
           settings.gitlabAccessToken,
           projectId,
           mergeBranchName,
-          targetBranch
+          remoteTarget.remoteBranch
         );
 
         if (existingMrResult.success && existingMrResult.mergeRequests?.length > 0) {
@@ -481,9 +522,9 @@ export const useCreateMergeBranch = ({
             settings.gitlabAccessToken,
             projectId,
             mergeBranchName,
-            targetBranch,
-            `${mergeBranchName} -> ${targetBranch}`,
-            `由 Git合并辅助工具自动创建\n\n源分支: ${currentBranch}\n目标分支: ${targetBranch}\n提交数量: ${commitsToCherryPick.length}`
+            remoteTarget.remoteBranch,
+            `${mergeBranchName} -> ${remoteTarget.remoteBranch}`,
+            `由 Git合并辅助工具自动创建\n\n源分支: ${currentBranch}\n目标分支: ${remoteTarget.remoteBranch}\n提交数量: ${commitsToCherryPick.length}`
           );
 
           if (mergeRequestResult.success) {

@@ -28,6 +28,10 @@ import { showSkipAbortDialog, sortCommitsByListOrderDesc } from '../utils/worksp
  * @param {string} [params.logPrefix] - 日志前缀
  * @param {Map<string,string>} [params.invalidAuthorMap] - author 邮箱不合规的提交（hash -> 原作者名），遴选成功后重写邮箱
  * @param {string} [params.replacementEmail] - 替换邮箱
+ * @param {'manual'|'agent'} [params.conflictStrategy] - 冲突处理方式；agent 表示自动调 AI 合并
+ * @param {{id: string, label: string}} [params.aiTool] - agent 策略下使用的 AI 工具
+ * @param {Object} [params.aiUi] - agent 策略下的界面回调 { setAiResolve, setIsResolving }
+ * @param {string} [params.aiPrompt] - 用户自定义的冲突解决提示词模板
  * @returns {Promise<{aborted: boolean, branchHasError: boolean}>}
  */
 export async function runCherryPickLoop(params) {
@@ -51,6 +55,10 @@ export async function runCherryPickLoop(params) {
     logPrefix = 'runCherryPickLoop',
     invalidAuthorMap = null,
     replacementEmail = null,
+    conflictStrategy = 'manual',
+    aiTool = null,
+    aiUi = null,
+    aiPrompt = '',
   } = params;
 
   const opTimestamp = new Date().toISOString();
@@ -86,6 +94,66 @@ export async function runCherryPickLoop(params) {
       setProgress(prev => ({ ...prev, visible: false, status: '操作已终止' }));
       setLoading(false);
       message.error('操作已终止');
+    }
+  };
+
+  /**
+   * Agent 策略：直接调本机 AI 工具解决当前冲突。
+   * 返回 true 表示已处理完成（调用方负责 continue），false 表示需要降级到手动处理。
+   */
+  const tryAgentResolveConflict = async (sha) => {
+    if (!aiTool || !aiUi?.setAiResolve) return false;
+
+    console.log(`[${new Date().toISOString()}] [${logPrefix}] 使用 ${aiTool.label} 自动解决冲突: ${targetBranch} / ${sha.substring(0, 8)}`);
+    aiUi.setIsResolving?.(true);
+    aiUi.setAiResolve({
+      visible: true,
+      toolLabel: aiTool.label,
+      activities: [],
+      finished: false,
+      error: '',
+      summary: '',
+      fileNotes: [],
+      cost: null,
+      canRevert: false,
+    });
+
+    try {
+      const result = await window.electronAPI.ai.resolveConflicts({
+        tool: aiTool.id,
+        branch: targetBranch,
+        source: 'cherry-pick',
+        // 用户补充的额外要求（空则只用内置规则）
+        userPrompt: aiPrompt || '',
+      });
+
+      aiUi.setAiResolve(prev => ({
+        ...prev,
+        finished: true,
+        error: result?.success ? '' : (result?.error || 'AI 处理冲突失败'),
+        summary: result?.summary || '',
+        fileNotes: result?.fileNotes || [],
+        cost: typeof result?.cost === 'number' ? result.cost : null,
+        canRevert: Boolean(result?.success),
+      }));
+
+      if (result?.success) {
+        // 让用户看到 AI 的结论一小会儿再继续，避免一闪而过
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        aiUi.setAiResolve(prev => ({ ...prev, visible: false }));
+        return true;
+      }
+
+      message.warning(`AI 未能解决冲突，转为手动处理：${result?.error || '未知原因'}`);
+      aiUi.setAiResolve(prev => ({ ...prev, visible: false }));
+      return false;
+    } catch (error) {
+      console.error(`[${logPrefix}] 调用 AI 失败:`, error);
+      message.warning(`调用 AI 失败，转为手动处理：${error.message}`);
+      aiUi.setAiResolve(prev => ({ ...prev, visible: false, finished: true, error: error.message }));
+      return false;
+    } finally {
+      aiUi.setIsResolving?.(false);
     }
   };
 
@@ -148,6 +216,21 @@ export async function runCherryPickLoop(params) {
         }
         // autoResult === 'fallback' → 继续走手动冲突处理
         message.warning('多语言自动合并失败，切换到手动处理模式');
+      }
+
+      // Agent 策略：用户已在遴选前选择「AI 自动处理」，这里直接拉起 AI，不再弹框打断
+      if (conflictStrategy === 'agent' && aiTool) {
+        const resolved = await tryAgentResolveConflict(sha);
+        if (resolved) {
+          const continueResult = await window.electronAPI.git.cherryPickContinue();
+          if (continueResult.success) {
+            await amendAuthorIfNeeded(sha);
+            continue; // 该提交已处理完，继续下一个
+          }
+          // AI 改完了但 continue 失败（例如仍有未 add 的冲突文件），降级到手动确认
+          message.warning(`AI 处理冲突后继续 cherry-pick 失败：${continueResult.error}，转为手动处理`);
+        }
+        // AI 失败/继续失败 → 落到下面的手动流程，用户可以接手
       }
 
       // 显示冲突解决 modal，等待用户操作

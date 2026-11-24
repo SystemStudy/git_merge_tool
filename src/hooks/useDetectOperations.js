@@ -1,6 +1,7 @@
 import { useCallback } from 'react';
 import { message } from 'antd';
-import { validateCustomBranches as validateCustomBranchesUtil, sortCommitsByListOrderDesc, stashUncommittedChangesIfNeeded } from '../utils/workspaceHelpers';
+import { validateCustomBranches as validateCustomBranchesUtil, sortCommitsByListOrderDesc, resolveBranchTargetForBranch, stashUncommittedChangesIfNeeded } from '../utils/workspaceHelpers';
+import { detectBranchConflicts } from '../utils/conflictDetect';
 
 export function useDetectOperations({
   selectedCommits,
@@ -68,9 +69,7 @@ export function useDetectOperations({
 
     // 按「界面列表中的位置」逆序排列，保证从最早的提交开始遴选（界面列表是最新在前）
     const commitsToCherryPick = sortCommitsByListOrderDesc([...selectedCommits], commitList);
-    const results = [];
     const originalBranch = currentBranch;
-    const username = currentUser.name || 'unknown';
 
     // 是否成功自动 stash，用于结束时精确恢复（stash 失败时不会误 pop）
     let stashed = false;
@@ -84,98 +83,23 @@ export function useDetectOperations({
       }
       stashed = stashResult.stashed;
 
-      for (let i = 0; i < effectiveBranches.length; i++) {
-        const targetBranch = effectiveBranches[i];
-        const opTimestamp = new Date().toISOString();
-        const branchTs = Date.now();
-        const tempBranchName = `test/${username}/${branchTs}`;
-
-        console.log(`[${opTimestamp}] [handleDetectConflicts] 检测分支 ${i + 1}/${effectiveBranches.length}: ${targetBranch}`);
-        console.log(`[${opTimestamp}] [handleDetectConflicts] 临时分支: ${tempBranchName}`);
-
-        setConflictProgress(prev => ({
-          ...prev,
-          status: `正在检测 ${i + 1}/${effectiveBranches.length}: ${targetBranch}`
-        }));
-
-        try {
-          // 强制使用目标分支所属远程仓库覆盖本地分支（远程仓库不一定是 origin，由主进程解析）
-          const syncResult = await window.electronAPI.git.forceSyncBranch(targetBranch);
-          if (syncResult.success === false) {
-            console.log(`[handleDetectConflicts] 同步目标分支 ${targetBranch} 失败: ${syncResult.error}，继续使用本地分支`);
-          }
-
-          await window.electronAPI.git.createBranch(tempBranchName, `origin/${targetBranch}`);
-          await window.electronAPI.git.checkout(tempBranchName);
-
-          const cherryPickResult = await window.electronAPI.git.cherryPick(commitsToCherryPick);
-          console.log(`[${opTimestamp}] [handleDetectConflicts] ${targetBranch} cherry-pick 结果:`, cherryPickResult);
-
-          const hasConflict = cherryPickResult.errors && cherryPickResult.errors.length > 0;
-
-          results.push({
-            targetBranch,
-            hasConflict,
-            errorCount: cherryPickResult.errors?.length || 0,
-            skippedCount: cherryPickResult.skipped?.length || 0,
-            successCount: cherryPickResult.success?.length || 0
-          });
-
+      // 检测逻辑与遴选前的预检共用同一实现，避免两处行为漂移
+      const results = await detectBranchConflicts({
+        branches: effectiveBranches,
+        commitsToCherryPick,
+        mergeType,
+        currentUser,
+        originBranch: originalBranch,
+        logPrefix: 'handleDetectConflicts',
+        onProgress: ({ current, total, targetBranch }) => {
           setConflictProgress(prev => ({
             ...prev,
-            current: i + 1
+            current: Math.max(0, current - 1),
+            total,
+            status: `正在检测 ${current}/${total}: ${targetBranch}`
           }));
-
-          await window.electronAPI.git.checkout(targetBranch);
-
-          try {
-            await window.electronAPI.git.deleteLocalBranch(tempBranchName, true);
-          } catch (e) {
-            console.log(`[${opTimestamp}] [handleDetectConflicts] 删除临时分支 ${tempBranchName} 失败:`, e.message);
-          }
-
-          try {
-            await window.electronAPI.git.cherryPickAbort();
-          } catch (e) {
-            // ignore
-          }
-
-        } catch (error) {
-          console.error(`[${opTimestamp}] [handleDetectConflicts] ${targetBranch} 检测失败:`, error);
-          results.push({
-            targetBranch,
-            hasConflict: true,
-            errorCount: 1,
-            skippedCount: 0,
-            successCount: 0
-          });
-
-          setConflictProgress(prev => ({
-            ...prev,
-            current: i + 1
-          }));
-
-          try {
-            await window.electronAPI.git.checkout(targetBranch);
-          } catch (e) {
-            // ignore
-          }
-
-          try {
-            await window.electronAPI.git.deleteLocalBranch(tempBranchName, true);
-          } catch (e) {
-            // ignore
-          }
-
-          try {
-            await window.electronAPI.git.cherryPickAbort();
-          } catch (e) {
-            // ignore
-          }
-        }
-      }
-
-      await window.electronAPI.git.checkout(originalBranch);
+        },
+      });
 
       if (stashed) {
         await window.electronAPI.git.stashPop();
@@ -293,7 +217,32 @@ export function useDetectOperations({
         }));
 
         try {
-          const checkResult = await window.electronAPI.git.checkCommitsInBranch(targetBranch, commitSubjects);
+          // custom 模式：先解析该分支所属远程仓库，再读取该远程分支上的提交记录
+          let target = { remote: 'origin', remoteBranch: targetBranch };
+          if (mergeType === 'custom') {
+            const resolvedTarget = await resolveBranchTargetForBranch(targetBranch, 'handleDetectChanges');
+            if (!resolvedTarget) {
+              results.push({
+                targetBranch,
+                commits: Object.fromEntries(commitSubjects.map(s => [s, false])),
+                error: '已跳过：未选择远程仓库'
+              });
+              setChangeDetectProgress(prev => ({ ...prev, current: i + 1 }));
+              continue;
+            }
+            target = resolvedTarget;
+          }
+
+          // 自定义分支可能属于非 origin 的远程仓库，先更新该远程分支引用，避免读到过期提交
+          if (mergeType === 'custom') {
+            try {
+              await window.electronAPI.git.fetchBranch(target.remoteBranch, target.remote);
+            } catch (e) {
+              console.warn(`[handleDetectChanges] 拉取 ${target.remote}/${target.remoteBranch} 失败: ${e.message}`);
+            }
+          }
+
+          const checkResult = await window.electronAPI.git.checkCommitsInBranch(target.remoteBranch, commitSubjects, target.remote);
           results.push({ targetBranch, commits: checkResult });
         } catch (error) {
           results.push({

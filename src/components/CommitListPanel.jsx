@@ -31,7 +31,6 @@ const CommitListPanel = ({
   filteredCommits,
   selectedCommitsSet,
   toggleCommitSelection,
-  handleRefreshLocal,
   handleRefreshRemote,
   loadMoreCommits,
   commitsListRef,
@@ -75,12 +74,6 @@ const CommitListPanel = ({
             }}
           >
             清空
-          </Button>
-          <Button
-            icon={<ReloadOutlined />}
-            onClick={handleRefreshLocal}
-          >
-            刷新本地提交记录内容
           </Button>
           <Button
             icon={<ReloadOutlined />}

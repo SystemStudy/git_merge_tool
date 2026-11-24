@@ -17,6 +17,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     save: (settings) => ipcRenderer.invoke('save-settings', settings)
   },
 
+  // 分支配置导入导出（导入只解析文件，不落库，由用户点保存生效）
+  branchConfig: {
+    exportConfig: (config) => ipcRenderer.invoke('branch-config-export', config),
+    importConfig: () => ipcRenderer.invoke('branch-config-import')
+  },
+
   // Git操作
   git: {
     getBranches: () => ipcRenderer.invoke('git-get-branches'),
@@ -28,28 +34,30 @@ contextBridge.exposeInMainWorld('electronAPI', {
     pull: (branch) => ipcRenderer.invoke('git-pull', branch),
     // options 可选：{ remote, remoteBranch }，用户手动指定目标分支的推送目标
     forceSyncBranch: (branch, options) => ipcRenderer.invoke('git-force-sync-branch', branch, options),
+    // 解析指定分支的推送目标（custom 模式用）：优先 upstream，其次远程跟踪引用
+    resolvePushTarget: (branch) => ipcRenderer.invoke('git-resolve-push-target', branch),
     checkout: (branch) => ipcRenderer.invoke('git-checkout', branch),
     cherryPick: (commitShas) => ipcRenderer.invoke('git-cherry-pick', commitShas),
     // remote/remoteBranch 省略时推送到 origin 的同名分支；遴选推送会传入解析出的推送目标
     push: (branch, remote, remoteBranch) => ipcRenderer.invoke('git-push', branch, remote, remoteBranch),
     createBranch: (branchName, baseBranch) => ipcRenderer.invoke('git-create-branch', branchName, baseBranch),
     deleteLocalBranch: (branchName, force) => ipcRenderer.invoke('git-delete-local-branch', branchName, force),
-    deleteRemoteBranch: (branchName) => ipcRenderer.invoke('git-delete-remote-branch', branchName),
+    deleteRemoteBranch: (branchName, remote) => ipcRenderer.invoke('git-delete-remote-branch', branchName, remote),
     hasUncommittedChanges: () => ipcRenderer.invoke('git-has-uncommitted-changes'),
     getUnmergedFiles: () => ipcRenderer.invoke('git-get-unmerged-files'),
     checkHasNewCommits: (targetBranch) => ipcRenderer.invoke('git-check-has-new-commits', targetBranch),
     stashCreate: (message) => ipcRenderer.invoke('git-stash-create', message),
     stashPop: () => ipcRenderer.invoke('git-stash-pop'),
-    getRemoteUrl: () => ipcRenderer.invoke('git-get-remote-url'),
+    getRemoteUrl: (remoteName) => ipcRenderer.invoke('git-get-remote-url', remoteName),
     commitExists: (branch, commitHash) => ipcRenderer.invoke('git-commit-exists', branch, commitHash),
-    checkCommitsInBranch: (branch, commitSubjects) => ipcRenderer.invoke('git-check-commits-in-branch', branch, commitSubjects),
+    checkCommitsInBranch: (branch, commitSubjects, remote) => ipcRenderer.invoke('git-check-commits-in-branch', branch, commitSubjects, remote),
     cherryPickSingle: (sha) => ipcRenderer.invoke('git-cherry-pick-single', sha),
     cherryPickContinue: () => ipcRenderer.invoke('git-cherry-pick-continue'),
     cherryPickAbort: () => ipcRenderer.invoke('git-cherry-pick-abort'),
     amendAuthor: (authorName, authorEmail) => ipcRenderer.invoke('git-amend-author', authorName, authorEmail),
-    detectVersion: (targetBranch, commitMessage) => ipcRenderer.invoke('git-detect-version', targetBranch, commitMessage),
-    checkBranchNameConflict: (branchName) => ipcRenderer.invoke('git-check-branch-name-conflict', branchName),
-    fetchBranch: (branchName) => ipcRenderer.invoke('git-fetch-branch', branchName),
+    detectVersion: (targetBranch, commitMessage, remote) => ipcRenderer.invoke('git-detect-version', targetBranch, commitMessage, remote),
+    checkBranchNameConflict: (branchName, remote) => ipcRenderer.invoke('git-check-branch-name-conflict', branchName, remote),
+    fetchBranch: (branchName, remote) => ipcRenderer.invoke('git-fetch-branch', branchName, remote),
     getConflictFileVersions: (filePaths) => ipcRenderer.invoke('git-get-conflict-file-versions', filePaths),
     writeFileAndStage: (files) => ipcRenderer.invoke('git-write-file-and-stage', files),
     getProjectPath: () => ipcRenderer.invoke('git-get-project-path'),
@@ -100,6 +108,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getInfo: () => ipcRenderer.invoke('app:get-update-info')
   },
 
+  // AI 智能解决冲突（调起本机已安装的 Claude Code / Codex CLI）
+  ai: {
+    detectTools: () => ipcRenderer.invoke('ai-detect-tools'),
+    getPromptTemplate: () => ipcRenderer.invoke('ai-get-prompt-template'),
+    testConnectivity: (toolId) => ipcRenderer.invoke('ai-test-connectivity', toolId),
+    resolveConflicts: (payload) => ipcRenderer.invoke('ai-resolve-conflicts', payload),
+    cancelResolve: () => ipcRenderer.invoke('ai-cancel-resolve'),
+    revertConflicts: (files) => ipcRenderer.invoke('ai-revert-conflicts', files)
+  },
+
   // 系统操作
   system: {
     openExternal: (url) => ipcRenderer.invoke('open-external', url),
@@ -118,11 +136,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
 
   // 事件监听
+  // 返回取消订阅函数：调用方（组件）据此精确移除自己的监听，
+  // 避免用 removeAllListeners 误删同一通道上其它组件实例的监听
   on: (channel, callback) => {
-    const validChannels = ['project-opened', 'menu-refresh', 'menu-git-fetch', 'menu-git-pull', 'menu-settings', 'update:status'];
-    if (validChannels.includes(channel)) {
-      ipcRenderer.on(channel, (event, ...args) => callback(...args));
+    const validChannels = ['project-opened', 'menu-refresh', 'menu-git-fetch', 'menu-git-pull', 'menu-settings', 'update:status', 'ai-resolve-progress'];
+    if (!validChannels.includes(channel)) {
+      return () => {};
     }
+    const listener = (event, ...args) => callback(...args);
+    ipcRenderer.on(channel, listener);
+    return () => ipcRenderer.removeListener(channel, listener);
   },
 
   removeAllListeners: (channel) => {

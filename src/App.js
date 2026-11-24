@@ -239,6 +239,7 @@ function App() {
                       onOpenProject={handleProjectSelect}
                       onSelectDirectory={handleSelectDirectory}
                       loading={loading}
+                      onThemeColorChange={setThemeColor}
                     />
                   ) : (
                     <MainWorkspace

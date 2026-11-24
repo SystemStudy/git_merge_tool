@@ -1,9 +1,9 @@
 import React from 'react';
 import {
-  Modal, Progress, Alert, Card, Tag, Button, Space, Table, Tabs, message, Input, Spin
+  Modal, Progress, Alert, Card, Tag, Button, Space, Table, Tabs, message, Input, Spin, Collapse
 } from 'antd';
 import {
-  BranchesOutlined, CopyOutlined, SearchOutlined
+  BranchesOutlined, CopyOutlined, SearchOutlined, CheckCircleOutlined
 } from '@ant-design/icons';
 
 const { Search } = Input;
@@ -261,11 +261,25 @@ export function MergeResultModal({ mergeResultModal, setMergeResultModal, select
 
 /**
  * 冲突解决 Modal
+ * 支持两种处理方式：外部编辑器手动解决、AI 智能解决（调起本机 Claude Code / Codex CLI）
  */
-export function ConflictResolveModal({ conflictModal, allFilesResolved, handleConflictConfirm, handleConflictCancel, handleOpenFile, handleMarkResolved }) {
+export function ConflictResolveModal({
+  conflictModal,
+  allFilesResolved,
+  handleConflictConfirm,
+  handleConflictCancel,
+  handleOpenFile,
+  handleMarkResolved,
+  aiTools = [],
+  aiResolving = false,
+  onAiResolve,
+}) {
+  // AI 工具探测是异步的，探测完成前不渲染该区域，避免按钮闪烁
+  const availableTools = (aiTools || []).filter((tool) => tool.available);
+
   return (
     <Modal
-      title="使用外部应用解决冲突"
+      title="解决合并冲突"
       open={conflictModal.visible}
       closable={false}
       maskClosable={false}
@@ -278,16 +292,47 @@ export function ConflictResolveModal({ conflictModal, allFilesResolved, handleCo
           确认
         </Button>
       ]}
-      width={600}
+      width={640}
     >
       <div style={{ padding: '10px 0' }}>
         <Alert
           message={conflictModal.source === 'merge' ? `合并 origin/${conflictModal.branch} 时发生冲突` : `Cherry-pick 到 ${conflictModal.branch} 时发生冲突`}
-          description={'请在外部编辑器中手动解决冲突，解决后点击\u201C已处理\u201D标记该文件。所有文件标记为已处理后，点击\u201C确认\u201D继续。'}
+          description={'可在外部编辑器中手动解决，或让 AI 自动分析冲突并写回结果。所有文件标记为已处理后，点击\u201C确认\u201D继续。'}
           type="error"
           showIcon
           style={{ marginBottom: 16 }}
         />
+
+        {availableTools.length > 0 && (
+          <div
+            style={{
+              padding: '12px 14px',
+              marginBottom: 16,
+              borderRadius: 8,
+              border: '1px dashed #d6d0ff',
+              background: '#f6f4ff',
+            }}
+          >
+            <div style={{ fontSize: 13, color: '#4b4b6b', marginBottom: 10 }}>
+              让 AI 分析冲突并自动写回合并结果（会读取冲突文件内容，可稍后撤销）
+            </div>
+            <Space wrap>
+              {availableTools.map((tool) => (
+                <Button
+                  key={tool.id}
+                  type="primary"
+                  ghost
+                  disabled={aiResolving}
+                  loading={aiResolving}
+                  onClick={() => onAiResolve?.(tool)}
+                >
+                  {tool.label} 智能解决
+                </Button>
+              ))}
+            </Space>
+          </div>
+        )}
+
         <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 8, color: '#333' }}>
           冲突文件（共 {conflictModal.files.length} 个）：
         </div>
@@ -327,6 +372,194 @@ export function ConflictResolveModal({ conflictModal, allFilesResolved, handleCo
     </Modal>
   );
 }
+
+/**
+ * AI 智能解决冲突进度 Modal
+ * 实时展示 CLI 输出，让用户看清 AI 正在做什么；支持取消
+ */
+export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert, reverting }) {
+  const { visible, toolLabel, activities, finished, error, summary, cost, canRevert, fileNotes } = aiResolve;
+  const outputRef = React.useRef(null);
+  const list = activities || [];
+  //  elapsed 兜底：即使活动事件没能送达，用户也能看出 AI 正在跑而不是卡死
+  const [elapsed, setElapsed] = React.useState(0);
+
+  React.useEffect(() => {
+    if (!visible || finished) {
+      setElapsed(0);
+      return undefined;
+    }
+    const timer = setInterval(() => setElapsed(prev => prev + 1), 1000);
+    return () => clearInterval(timer);
+  }, [visible, finished]);
+
+  // 有新活动时自动滚到底部，让用户始终看到最新一步
+  React.useEffect(() => {
+    if (outputRef.current) {
+      outputRef.current.scrollTop = outputRef.current.scrollHeight;
+    }
+  }, [list.length]);
+
+  const notes = (fileNotes || []).filter((note) => note && (note.detail || note.path));
+  const collapseItems = notes.map((note, index) => ({
+    key: String(index),
+    label: (
+      <Space size={8}>
+        <CheckCircleOutlined style={{ color: '#52c41a' }} />
+        <span style={{ fontFamily: 'Monaco, Consolas, monospace', fontSize: 13, wordBreak: 'break-all' }}>
+          {note.path || '合并说明'}
+        </span>
+      </Space>
+    ),
+    children: (
+      <div style={{ whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: 1.7, color: '#3f3f46' }}>
+        {note.detail || '（该文件没有额外说明）'}
+      </div>
+    ),
+  }));
+
+  return (
+    <Modal
+      title={`AI 智能解决冲突${toolLabel ? ` · ${toolLabel}` : ''}`}
+      open={visible}
+      closable={false}
+      maskClosable={false}
+      zIndex={2500}
+      footer={[
+        finished && canRevert ? (
+          <Button key="revert" danger loading={reverting} onClick={onRevert}>
+            撤销 AI 改动
+          </Button>
+        ) : null,
+        finished ? (
+          <Button key="close" type="primary" onClick={onClose}>
+            关闭
+          </Button>
+        ) : (
+          <Button key="cancel" danger onClick={onCancel}>
+            取消
+          </Button>
+        ),
+      ].filter(Boolean)}
+      width={760}
+    >
+      <div style={{ padding: '4px 0' }}>
+        {/* 执行中：实时活动流（思考 / 工具调用 / 回答），让用户感知 AI 在工作 */}
+        {!finished && (
+          <>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
+              <Spin size="small" />
+              <span style={{ color: '#1890ff', fontSize: 13 }}>
+                AI 正在分析冲突文件并写回合并结果（已运行 {elapsed} 秒），请勿关闭窗口...
+              </span>
+            </div>
+            <div
+              ref={outputRef}
+              style={{
+                // 过程区只占一半高度：完整过程可滚动查看，不抢悬念
+                maxHeight: 180,
+                overflow: 'auto',
+                background: '#fafafa',
+                border: '1px solid #f0f0f0',
+                borderRadius: 8,
+                padding: '10px 12px',
+              }}
+            >
+              {list.length === 0 && (
+                <div style={{ color: '#bfbfbf', fontSize: 13 }}>
+                  正在启动 AI 工具...（已等待 {elapsed} 秒）
+                </div>
+              )}
+              {list.map((item, index) => (
+                <AiActivityLine key={index} kind={item.kind} text={item.text} />
+              ))}
+            </div>
+          </>
+        )}
+
+        {error && (
+          <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} />
+        )}
+
+        {/* 完成：只保留结论 + 按文件折叠的说明，不再展示原始输出 */}
+        {finished && !error && (
+          <>
+            <Alert
+              type="success"
+              showIcon
+              message="AI 已处理完成，冲突文件已标记为已解决"
+              description={
+                <div style={{ color: '#8c8c8c', fontSize: 12 }}>
+                  请复核改动后再点「确认」继续。
+                  {typeof cost === 'number' ? ` 本次调用花费约 $${cost.toFixed(4)}。` : ''}
+                </div>
+              }
+              style={{ marginBottom: 12 }}
+            />
+            <div
+              style={{
+                background: '#f6ffed',
+                border: '1px solid #b7eb8f',
+                borderRadius: 8,
+                padding: notes.length > 0 ? 8 : 14,
+              }}
+            >
+              {notes.length > 0 ? (
+                <Collapse
+                  ghost
+                  size="small"
+                  items={collapseItems}
+                  // 默认全部收起，用户按需展开
+                  defaultActiveKey={[]}
+                />
+              ) : (
+                <div style={{ whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: 1.7, color: '#3f3f46' }}>
+                  {summary || 'AI 未返回逐文件说明。'}
+                </div>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+/** 单条 AI 活动：按类型区分颜色与图标，避免整屏一色分不清在做什么 */
+function AiActivityLine({ kind, text }) {
+  const styleMap = {
+    thinking: { color: '#8c8c8c', icon: '💭', prefix: '思考' },
+    tool: { color: '#1677ff', icon: '🔧', prefix: '' },
+    text: { color: '#262626', icon: '💬', prefix: '' },
+    result: { color: '#8c8c8c', icon: '↳', prefix: '' },
+    system: { color: '#8c8c8c', icon: '•', prefix: '' },
+    raw: { color: '#bfbfbf', icon: '·', prefix: '' },
+  };
+  const style = styleMap[kind] || styleMap.raw;
+  const isThinking = kind === 'thinking';
+
+  return (
+    <div
+      style={{
+        display: 'flex',
+        gap: 8,
+        alignItems: 'flex-start',
+        marginBottom: 6,
+        fontSize: 13,
+        lineHeight: 1.6,
+        color: style.color,
+        fontStyle: isThinking ? 'italic' : 'normal',
+      }}
+    >
+      <span style={{ flexShrink: 0, opacity: 0.85 }}>{style.icon}</span>
+      <span style={{ wordBreak: 'break-word', whiteSpace: 'pre-wrap' }}>
+        {style.prefix ? `${style.prefix}：` : ''}
+        {text}
+      </span>
+    </div>
+  );
+}
+
 
 /**
  * CherryPick 进度 Modal
@@ -390,17 +623,12 @@ export function CherryPickProgressModal({ cherryPickProgress }) {
 }
 
 /**
- * 刷新加载 Modal（本地重载 / 远程 fetch 单次操作，无分步进度，用 Spin 展示 loading）
+ * 刷新加载 Modal（远程 fetch 单次操作，无分步进度，用 Spin 展示 loading）
  */
-export function RefreshLoadingModal({ visible, mode = 'remote' }) {
-  const refreshConfig = {
-    local: { title: '刷新本地提交记录', description: '正在加载本地提交记录...' },
-    remote: { title: '刷新远程提交记录', description: '正在同步远程仓库分支提交内容...' }
-  }[mode] || { title: '刷新远程提交记录', description: '正在同步远程仓库分支提交内容...' };
-
+export function RefreshLoadingModal({ visible }) {
   return (
     <Modal
-      title={refreshConfig.title}
+      title="刷新远程提交记录"
       open={visible}
       closable={false}
       footer={null}
@@ -412,7 +640,7 @@ export function RefreshLoadingModal({ visible, mode = 'remote' }) {
       <div style={{ padding: '32px 0', textAlign: 'center' }}>
         <Spin size="large" />
         <div style={{ marginTop: 20, color: '#1890ff', fontSize: 16, fontWeight: 500 }}>
-          {refreshConfig.description}
+          正在同步远程仓库分支提交内容...
         </div>
       </div>
     </Modal>

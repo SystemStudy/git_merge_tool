@@ -44,16 +44,16 @@ function resolveTagPattern(targetBranch) {
 }
 
 module.exports = function registerGitVersionHandlers(ipcMain, { getGit, getProjectPath }) {
-  ipcMain.handle('git-detect-version', async (event, targetBranch, commitMessage) => {
+  ipcMain.handle('git-detect-version', async (event, targetBranch, commitMessage, remote = 'origin') => {
     const timestamp = formatTimestamp();
     const tagPattern = resolveTagPattern(targetBranch);
-    console.debug(`[${timestamp}] [git-detect-version] 检测版本: branch=${targetBranch}, pattern=${tagPattern}, message=${commitMessage}`);
+    console.debug(`[${timestamp}] [git-detect-version] 检测版本: branch=${targetBranch}, remote=${remote || 'origin'}, pattern=${tagPattern}, message=${commitMessage}`);
 
     if (!getGit()) throw new Error('未打开项目');
 
     try {
       const git = getGit();
-      const branchRef = `origin/${targetBranch}`;
+      const branchRef = `${remote || 'origin'}/${targetBranch}`;
 
       const logOutput = await git.raw([
         'log', branchRef, '--format=%H%n%s', '-n', '5000', '--no-merges'

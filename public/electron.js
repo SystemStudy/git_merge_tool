@@ -1,9 +1,8 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog } = require('electron');
 const isDev = require('electron-is-dev');
 const path = require('path');
 const Store = require('electron-store');
 const simpleGit = require('simple-git');
-const fs = require('fs');
 const fsPromises = require('fs').promises;
 const { initLogger, getLogFilePath, closeLogger } = require('./logger');
 
@@ -15,6 +14,7 @@ const registerSystemHandlers = require('./ipc-handlers/ipc-system');
 const registerRemoteRepoHandlers = require('./ipc-handlers/ipc-remote-repos');
 const registerVersionJsonHandlers = require('./ipc-handlers/ipc-version-json');
 const registerUpdaterHandlers = require('./ipc-handlers/ipc-updater');
+const registerAiConflictHandlers = require('./ipc-handlers/ipc-ai-conflict');
 const projectStore = require('./project-store');
 
 initLogger();
@@ -27,9 +27,9 @@ const store = new Store({
   defaults: {
     remoteRepos: [],
     settings: {
-      testBranches: 'smoke\nstable/sp4/smoke\nstable/sp3/smoke\nstable/sp2/smoke\nstable/sp1/smoke',
-      releaseBranches: 'develop\nstable/sp4/develop\nstable/sp3/develop\nstable/sp2/develop\nstable/sp1/develop',
-      bugTestBranches: 'smoke\nstable/sp4/bugfix\nstable/sp3/bugfix\nstable/sp2/bugfix\nstable/sp1/bugfix',
+      testBranches: 'smoke\nstable/v5.5/smoke\nstable/sp4/smoke\nstable/sp3/smoke\nstable/sp2/smoke\nstable/sp1/smoke',
+      releaseBranches: 'develop\nstable/v5.5/develop\nstable/sp4/develop\nstable/sp3/develop\nstable/sp2/develop\nstable/sp1/develop',
+      bugTestBranches: 'smoke\nstable/v5.5/bugfix\nstable/sp4/bugfix\nstable/sp3/bugfix\nstable/sp2/bugfix\nstable/sp1/bugfix',
       customBranches: '',
       gitlabServerUrl: 'https://git.landray.com.cn/',
       gitlabAccessToken: '',
@@ -38,7 +38,6 @@ const store = new Store({
       defaultDeleteSourceEnabled: true,
       authorReplaceEmail: '',        // author 邮箱不合规时的默认替换邮箱
       themeColor: '#4F46E5',
-      updateChannel: 'stable',       // 更新通道: stable(正式版) / beta(测试版)
     }
   }
 });
@@ -299,9 +298,13 @@ function setupIpcHandlers() {
   });
   registerRemoteRepoHandlers(ipcMain, { getGit });
   registerVersionJsonHandlers(ipcMain, { getGit, getProjectPath });
+  registerAiConflictHandlers(ipcMain, {
+    getGit,
+    getProjectPath,
+    getWindow: () => mainWindow
+  });
   updateController = registerUpdaterHandlers(ipcMain, {
-    getWindow: () => mainWindow,
-    store
+    getWindow: () => mainWindow
   });
 }
 

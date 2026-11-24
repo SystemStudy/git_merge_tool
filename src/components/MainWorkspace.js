@@ -26,6 +26,7 @@ import {
   MergeProgressModal,
   MergeResultModal,
   ConflictResolveModal,
+  AiResolveProgressModal,
   CherryPickProgressModal,
   CherryPickResultModal,
   ConflictProgressModal,
@@ -53,7 +54,6 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
   const [mergeType, setMergeType] = useState('bug');
   const [loading, setLoading] = useState(false); // 遴选 / 创建合并分支操作时的按钮 loading 态
   const [refreshing, setRefreshing] = useState(false); // 刷新 / 加载提交内容时的弹窗 loading 态
-  const [refreshMode, setRefreshMode] = useState('local'); // 刷新弹窗模式：local=本地提交记录，remote=远程提交记录
   const [loadingMore, setLoadingMore] = useState(false);
   const [settings, setSettings] = useState({});
   const [settingsVisible, setSettingsVisible] = useState(false);
@@ -120,6 +120,10 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
   const [conflictModal, setConflictModal] = useState({ visible: false, files: [], branch: '', sha: '' });
   const [, setConflictAutoMerging] = useState(false);
   const conflictResolveRef = useRef(null);
+  // AI 智能解决冲突：可用工具列表 + 执行中的进度状态
+  const [aiTools, setAiTools] = useState([]);
+  const [aiResolving, setAiResolving] = useState(false);
+  const [aiResolve, setAiResolve] = useState({ visible: false, toolLabel: '', output: '', finished: false, error: '', summary: '', cost: null });
 
   // 优化：使用 ref 存储 selectedCommits 的 Set 以提高查找性能
   const selectedCommitsRef = useRef(new Set());
@@ -220,6 +224,147 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
     conflictResolveRef.current?.('abort');
   };
 
+  // 冲突弹窗出现时探测本机可用的 AI CLI（一次即可，结果缓存到组件卸载）
+  useEffect(() => {
+    if (!conflictModal.visible || aiTools.length > 0) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const result = await window.electronAPI.ai.detectTools();
+        if (cancelled) return;
+        if (result?.success) {
+          setAiTools(result.tools || []);
+        } else {
+          console.warn('[MainWorkspace] 探测 AI 工具失败:', result?.error);
+        }
+      } catch (e) {
+        console.warn('[MainWorkspace] 探测 AI 工具异常:', e.message);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [conflictModal.visible, aiTools.length]);
+
+  // 订阅主进程推送的 AI 执行活动（思考 / 工具调用 / 回答）
+  useEffect(() => {
+    const handleProgress = (payload) => {
+      if (!payload || payload.type !== 'activity') return;
+      setAiResolve(prev => ({
+        ...prev,
+        // 只保留最近 200 条，避免长时间任务把内存撑大
+        activities: [...(prev.activities || []), { kind: payload.kind, text: payload.text }].slice(-200)
+      }));
+    };
+    // on 返回取消订阅函数，只移除本组件自己的监听
+    const unsubscribe = window.electronAPI?.on('ai-resolve-progress', handleProgress);
+    return () => {
+      if (typeof unsubscribe === 'function') {
+        unsubscribe();
+      } else {
+        window.electronAPI?.removeAllListeners('ai-resolve-progress');
+      }
+    };
+  }, []);
+
+  // 让指定 AI 工具解决当前冲突；完成后主进程已自动 git add，这里刷新弹窗中的文件状态
+  const handleAiResolve = async (tool) => {
+    if (aiResolving) return;
+    setAiResolving(true);
+    setAiResolve({
+      visible: true,
+      toolLabel: tool.label,
+      activities: [],
+      finished: false,
+      error: '',
+      summary: '',
+      fileNotes: [],
+      cost: null,
+      canRevert: false
+    });
+
+    try {
+      const result = await window.electronAPI.ai.resolveConflicts({
+        tool: tool.id,
+        branch: conflictModal.branch,
+        source: conflictModal.source || 'cherry-pick',
+        // 用户在「应用设置 → Agent代理」里补充的额外要求（空则只用内置规则）
+        userPrompt: settings?.aiConflictPrompt || '',
+      });
+
+      if (result?.success) {
+        setAiResolve(prev => ({
+          ...prev,
+          finished: true,
+          summary: result.summary || '',
+          fileNotes: result.fileNotes || [],
+          cost: typeof result.cost === 'number' ? result.cost : null,
+          canRevert: true
+        }));
+        // AI 已把文件标记为已解决：同步弹窗中的勾选状态，用户可直接点「确认」
+        setConflictModal(prev => ({
+          ...prev,
+          files: prev.files.map(f => ({ ...f, resolved: true }))
+        }));
+        if (result.remaining?.length > 0) {
+          message.warning(`仍有 ${result.remaining.length} 个文件存在冲突标记，请手动检查`);
+        } else {
+          message.success(`AI 已解决并暂存 ${result.staged}/${result.total} 个冲突文件`);
+        }
+      } else {
+        setAiResolve(prev => ({
+          ...prev,
+          finished: true,
+          error: result?.error || 'AI 解决冲突失败'
+        }));
+        if (result?.cancelled) {
+          message.info('已取消 AI 解决冲突');
+        } else {
+          message.error(result?.error || 'AI 解决冲突失败');
+        }
+      }
+    } catch (e) {
+      setAiResolve(prev => ({ ...prev, finished: true, error: e.message }));
+      message.error('调用 AI 失败: ' + e.message);
+    } finally {
+      setAiResolving(false);
+    }
+  };
+
+  // 取消正在执行的 AI 任务（关闭进度弹窗，冲突弹窗保持原状）
+  const handleAiResolveCancel = async () => {
+    try {
+      await window.electronAPI.ai.cancelResolve();
+    } catch (e) {
+      console.warn('[MainWorkspace] 取消失败:', e.message);
+    }
+    setAiResolve(prev => ({ ...prev, visible: false, finished: true }));
+    setAiResolving(false);
+  };
+
+  // 撤销 AI 对冲突文件的改动：恢复冲突标记，回到可重新处理的状态
+  const [aiReverting, setAiReverting] = useState(false);
+  const handleAiRevert = async () => {
+    const files = (conflictModal.files || []).map(f => f.path).filter(Boolean);
+    if (files.length === 0) return;
+    setAiReverting(true);
+    try {
+      const result = await window.electronAPI.ai.revertConflicts(files);
+      if (result?.success) {
+        message.success('已撤销 AI 改动，冲突文件已恢复为冲突状态');
+        setConflictModal(prev => ({
+          ...prev,
+          files: prev.files.map(f => ({ ...f, resolved: false }))
+        }));
+        setAiResolve(prev => ({ ...prev, visible: false, canRevert: false }));
+      } else {
+        message.error('撤销失败: ' + (result?.error || '未知错误'));
+      }
+    } catch (e) {
+      message.error('撤销失败: ' + e.message);
+    } finally {
+      setAiReverting(false);
+    }
+  };
+
   // 多语言文件自动合并处理
   const handleAutoMergeLanguageFiles = useCallback(async (targetBranch, sha, conflictedFiles) => {
     message.info('检测到多语言文件冲突，正在执行自动合并操作');
@@ -305,6 +450,10 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
       }
     };
     init();
+    // 初始化只在挂载时执行一次：loadCommits 内部读取 skipCount（响应式 state），
+    // ESLint 因此要求把它加入依赖，但加进去会导致 skipCount 变化时重复执行整套初始化。
+    // 处理方式与下方 viewBranch effect 一致，显式忽略该规则。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // 当viewBranch变化时加载提交记录
@@ -532,29 +681,10 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshToken]);
 
-  // 刷新本地提交记录内容：仅重载当前查看分支的本地提交列表，不触碰仓库状态
-  // 本地刷新速度很快，不弹 Modal loading，避免弹窗一闪而过影响体验
-  const handleRefreshLocal = async () => {
-    if (isRefreshingRef.current) return;
-    isRefreshingRef.current = true;
-    setSearchText('');
-    setShowMyCommits(false);
-    setAllCommits([]);
-    allCommitsLoadedRef.current = false;
-    try {
-      await loadCommits(viewBranch, true, false);
-    } catch (e) {
-      console.error('[handleRefreshLocal] 刷新本地提交记录失败:', e);
-    } finally {
-      isRefreshingRef.current = false;
-    }
-  };
-
   // 刷新远程提交记录：同步远程引用后重载分支与提交列表，不修改本地分支/工作区
   const handleRefreshRemote = async () => {
     if (isRefreshingRef.current) return;
     isRefreshingRef.current = true;
-    setRefreshMode('remote');
     setRefreshing(true);
     setSearchText('');
     setShowMyCommits(false);
@@ -583,6 +713,7 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
     selectedTargetBranches,
     mergeType,
     currentBranch,
+    currentUser,
     viewBranch,
     setLoading,
     setCherryPickProgress,
@@ -597,6 +728,11 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
     commitList: filteredCommits,
     settings,
     setSettings,
+    // 冲突预检选中「AI 自动处理」后，遴选循环需要这些回调来驱动 AI 进度弹窗
+    aiTools,
+    setAiTools,
+    setAiResolve,
+    setAiResolving,
   });
 
   // 跨仓库功能占位：逻辑待补
@@ -731,7 +867,6 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
           filteredCommits={filteredCommits}
           selectedCommitsSet={selectedCommitsSet}
           toggleCommitSelection={toggleCommitSelection}
-          handleRefreshLocal={handleRefreshLocal}
           handleRefreshRemote={handleRefreshRemote}
           loadMoreCommits={loadMoreCommits}
           commitsListRef={commitsListRef}
@@ -802,10 +937,27 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
       </Drawer>
 
       {/* 所有进度/结果 Modal */}
-      <RefreshLoadingModal visible={refreshing} mode={refreshMode} />
+      <RefreshLoadingModal visible={refreshing} />
       <MergeProgressModal mergeProgress={mergeProgress} />
       <MergeResultModal mergeResultModal={mergeResultModal} setMergeResultModal={setMergeResultModal} selectedCommits={selectedCommits} findCommitByHash={findCommitByHash} />
-      <ConflictResolveModal conflictModal={conflictModal} allFilesResolved={allFilesResolved} handleConflictConfirm={handleConflictConfirm} handleConflictCancel={handleConflictCancel} handleOpenFile={handleOpenFile} handleMarkResolved={handleMarkResolved} />
+      <ConflictResolveModal
+        conflictModal={conflictModal}
+        allFilesResolved={allFilesResolved}
+        handleConflictConfirm={handleConflictConfirm}
+        handleConflictCancel={handleConflictCancel}
+        handleOpenFile={handleOpenFile}
+        handleMarkResolved={handleMarkResolved}
+        aiTools={aiTools}
+        aiResolving={aiResolving}
+        onAiResolve={handleAiResolve}
+      />
+      <AiResolveProgressModal
+        aiResolve={aiResolve}
+        onCancel={handleAiResolveCancel}
+        onClose={() => setAiResolve(prev => ({ ...prev, visible: false }))}
+        onRevert={handleAiRevert}
+        reverting={aiReverting}
+      />
       <CherryPickProgressModal cherryPickProgress={cherryPickProgress} />
       <CherryPickResultModal cherryPickResultModal={cherryPickResultModal} setCherryPickResultModal={setCherryPickResultModal} projectName={project?.info?.name} />
       <ConflictProgressModal conflictProgress={conflictProgress} />

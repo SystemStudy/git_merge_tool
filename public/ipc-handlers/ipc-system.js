@@ -80,6 +80,83 @@ module.exports = function registerSystemHandlers(ipcMain, { mainWindow, store, p
     return { success: true };
   });
 
+  /** 分支配置导入导出的文件标识，避免把任意 JSON 当作配置导入 */
+  const BRANCH_CONFIG_TYPE = 'landray-git-tool-branch-config';
+  const BRANCH_CONFIG_FIELDS = ['testBranches', 'releaseBranches', 'bugTestBranches'];
+
+  // 导出分支配置到 JSON 文件（不读写 store，仅落盘当前表单内容）
+  ipcMain.handle('branch-config-export', async (event, config) => {
+    const timestamp = formatTimestamp();
+    const date = new Date().toISOString().slice(0, 10);
+    try {
+      const result = await dialog.showSaveDialog(mainWindow, {
+        title: '导出分支配置',
+        defaultPath: `git-merge-branch-config-${date}.json`,
+        filters: [{ name: 'JSON 文件', extensions: ['json'] }]
+      });
+      if (result.canceled || !result.filePath) {
+        return { success: false, canceled: true };
+      }
+
+      const payload = {
+        type: BRANCH_CONFIG_TYPE,
+        version: 1,
+        exportedAt: new Date().toISOString(),
+      };
+      for (const field of BRANCH_CONFIG_FIELDS) {
+        const value = config && typeof config[field] === 'string' ? config[field] : '';
+        payload[field] = value;
+      }
+
+      fs.writeFileSync(result.filePath, JSON.stringify(payload, null, 2), 'utf8');
+      console.debug(`[${timestamp}] [branch-config-export] 已导出到 ${result.filePath}`);
+      return { success: true, path: result.filePath };
+    } catch (error) {
+      console.error(`[${timestamp}] [branch-config-export] 导出失败: ${error.message}`);
+      return { success: false, error: error.message };
+    }
+  });
+
+  // 读取分支配置文件并返回内容（只解析，不写入 store —— 需要用户自己点保存）
+  ipcMain.handle('branch-config-import', async () => {
+    const timestamp = formatTimestamp();
+    try {
+      const result = await dialog.showOpenDialog(mainWindow, {
+        title: '导入分支配置',
+        properties: ['openFile'],
+        filters: [{ name: 'JSON 文件', extensions: ['json'] }]
+      });
+      if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
+        return { success: false, canceled: true };
+      }
+
+      const filePath = result.filePaths[0];
+      const raw = fs.readFileSync(filePath, 'utf8');
+      let data;
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        return { success: false, error: '文件不是合法的 JSON，无法解析' };
+      }
+      if (!data || typeof data !== 'object') {
+        return { success: false, error: '文件内容不是对象，无法识别为分支配置' };
+      }
+      if (!BRANCH_CONFIG_FIELDS.some((field) => typeof data[field] === 'string')) {
+        return { success: false, error: '文件里没有找到分支配置字段（testBranches / releaseBranches / bugTestBranches）' };
+      }
+
+      const config = {};
+      for (const field of BRANCH_CONFIG_FIELDS) {
+        config[field] = typeof data[field] === 'string' ? data[field] : '';
+      }
+      console.debug(`[${timestamp}] [branch-config-import] 已读取 ${filePath}`);
+      return { success: true, config, path: filePath };
+    } catch (error) {
+      console.error(`[${timestamp}] [branch-config-import] 导入失败: ${error.message}`);
+      return { success: false, error: error.message };
+    }
+  });
+
   // 在浏览器中打开
   ipcMain.handle('open-external', (event, url) => {
     shell.openExternal(url);

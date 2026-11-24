@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Button, Input, Select, message } from 'antd';
+import { Modal, Button, Input, Select, Tag, Divider, Alert, message } from 'antd';
 import { CodeOutlined, BranchesOutlined, FileTextOutlined } from '@ant-design/icons';
 
 // 生成随机分支名后缀（a-z, 0-9）
@@ -292,71 +292,92 @@ export const getTargetBranches = (mergeType, settings, customBranchInputs) => {
 };
 
 /**
- * 让用户为目标分支指定「远程仓库 + 该仓库上的分支名」。
- * 多个远程仓库可能存在同名分支（如都叫 develop），且本地分支名与远程分支名未必一致，
- * 因此不做推断，由用户自己填写。
- * @param {{branch: string, remotes: string[], error?: string, initialTarget?: {remote: string, remoteBranch: string}}} params
- *        error 有值时表示上一次填写失败，会作为提示展示并把分支名清空以便重新填写
- * @returns {Promise<{remote: string, remoteBranch: string}|null>} 返回 null 表示用户选择跳过该分支
+ * 遴选前预检发现目标分支存在冲突时，询问用户冲突处理方式。
+ * @param {Object} params
+ * @param {string[]} params.conflictBranches - 预检判定有冲突的分支
+ * @param {string[]} params.cleanBranches - 预检判定无冲突的分支
+ * @param {Array<{id: string, label: string}>} params.aiTools - 本机可用的 AI 工具
+ * @returns {Promise<{strategy: 'agent'|'manual', tool: Object|null}|null>} null 表示用户取消操作
  */
-export const promptRemoteRepoForBranch = ({ branch, remotes, error, initialTarget }) => {
+export const promptConflictStrategy = ({ conflictBranches, cleanBranches, aiTools = [] }) => {
   return new Promise((resolve) => {
-    const options = (remotes || []).map((name) => ({ label: name, value: name }));
-    const lastRemote = initialTarget?.remote && options.some((o) => o.value === initialTarget.remote)
-      ? initialTarget.remote
-      : '';
-    // 只有一个远程仓库时没有歧义，直接预选；多个时留空强制用户主动选择，避免误点确认推错仓库
-    let selectedRemote = lastRemote || (options.length === 1 ? options[0].value : '');
-    // 上一次失败了就清空分支名，强制重新填写；首次默认沿用目标分支名（多数情况一致，可直接确认）
-    let remoteBranch = error ? '' : branch;
+    let selectedToolId = aiTools[0]?.id || '';
+    const hasTools = aiTools.length > 0;
+    const selectedTool = () => aiTools.find((tool) => tool.id === selectedToolId) || null;
 
     const { destroy } = Modal.confirm({
-      title: '请指定目标分支的推送目标',
-      width: 560,
+      title: '预检：以下目标分支存在冲突',
+      width: 600,
       styles: { body: { padding: '20px 24px' } },
       content: (
         <div>
-          <p style={error ? { color: '#cf1322' } : undefined}>
-            {error || `分支 ${branch} 未配置 upstream，无法自动识别所属远程仓库。`}
-          </p>
-          <div style={{ marginBottom: 8 }}>推送到哪个远程仓库：</div>
-          <Select
-            style={{ width: '100%', marginBottom: 16 }}
-            value={selectedRemote || undefined}
-            placeholder="请选择远程仓库"
-            onChange={(value) => { selectedRemote = value; }}
-            options={options}
-          />
-          <div style={{ marginBottom: 8 }}>该仓库上的分支名：</div>
-          <Input
-            defaultValue={remoteBranch}
-            placeholder="请填写所选远程仓库上真实存在的分支名，例如 develop"
-            onChange={(e) => { remoteBranch = e.target.value; }}
-          />
-          <div style={{ color: '#8c8c8c', fontSize: 12, marginTop: 4 }}>
-            注意：这里填的是「上面所选远程仓库」上的分支名，不一定等于目标分支名 {branch}
+          <div style={{ marginBottom: 12 }}>
+            <Tag color="red">有冲突 {conflictBranches.length} 个</Tag>
+            <Tag color="green">无冲突 {cleanBranches.length} 个</Tag>
           </div>
+          {conflictBranches.length > 0 && (
+            <div style={{ marginBottom: 10 }}>
+              <div style={{ fontSize: 13, color: '#cf1322', marginBottom: 4 }}>遴选时会冲突：</div>
+              <div style={{ maxHeight: 120, overflow: 'auto' }}>
+                {conflictBranches.map((branch) => (
+                  <div key={branch} style={{ fontFamily: 'Monaco, Consolas, monospace', fontSize: 12 }}>
+                    · {branch}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          {cleanBranches.length > 0 && (
+            <div style={{ marginBottom: 10 }}>
+              <div style={{ fontSize: 13, color: '#389e0d', marginBottom: 4 }}>可正常合入：</div>
+              <div style={{ maxHeight: 100, overflow: 'auto' }}>
+                {cleanBranches.map((branch) => (
+                  <div key={branch} style={{ fontFamily: 'Monaco, Consolas, monospace', fontSize: 12 }}>
+                    · {branch}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <Divider style={{ margin: '12px 0' }} />
+
+          <div style={{ fontSize: 13, marginBottom: 8 }}>冲突处理方式：</div>
+          <div style={{ fontSize: 12, color: '#8c8c8c', marginBottom: 10 }}>
+            <div>· 自动处理：遴选遇到冲突时直接调用下面的 AI 工具合并，成功则继续，失败会自动转为手动</div>
+            <div>· 手动处理：每次冲突都弹出冲突窗口，由你决定如何解决（与现在一致）</div>
+          </div>
+          {hasTools ? (
+            <Select
+              style={{ width: '100%' }}
+              value={selectedToolId || undefined}
+              onChange={(value) => { selectedToolId = value; }}
+              options={aiTools.map((tool) => ({ label: tool.label, value: tool.id }))}
+            />
+          ) : (
+            <Alert
+              type="info"
+              showIcon
+              message="未检测到可用的 AI 工具"
+              description="可在「应用设置 → Agent代理」中查看安装状态，本次只能手动处理冲突。"
+            />
+          )}
         </div>
       ),
       footer: (
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
           <Button onClick={() => { destroy(); resolve(null); }}>
-            跳过该分支
+            取消操作
           </Button>
-          <Button type="primary" onClick={() => {
-            const targetBranch = (remoteBranch || '').trim();
-            if (!selectedRemote) {
-              message.error('请选择远程仓库');
-              return;
-            }
-            if (!targetBranch) {
-              message.error('请填写该仓库上的分支名');
-              return;
-            }
-            destroy();
-            resolve({ remote: selectedRemote, remoteBranch: targetBranch });
-          }}>
-            确认
+          <Button onClick={() => { destroy(); resolve({ strategy: 'manual', tool: null }); }}>
+            手动处理
+          </Button>
+          <Button
+            type="primary"
+            disabled={!hasTools}
+            onClick={() => { destroy(); resolve({ strategy: 'agent', tool: selectedTool() }); }}
+          >
+            AI 自动处理
           </Button>
         </div>
       ),
@@ -450,6 +471,91 @@ export const validateCustomBranches = async (branchNames) => {
   }
 
   return { valid, invalid };
+};
+
+/**
+ * custom 模式下同名分支存在于多个远程仓库时，让用户选择要推送到的远程仓库。
+ * 此时分支名是确定的（与目标分支同名），只需要确认远程仓库。
+ * @param {{branch: string, candidates: string[]}} params
+ * @returns {Promise<string|null>} 返回远程仓库名；null 表示用户选择跳过该分支
+ */
+export const promptRemoteSelectForBranch = ({ branch, candidates }) => {
+  return new Promise((resolve) => {
+    const options = (candidates || []).map((name) => ({ label: name, value: name }));
+    let selectedRemote = options[0]?.value || '';
+
+    const { destroy } = Modal.confirm({
+      title: '请选择目标分支所属的远程仓库',
+      width: 480,
+      styles: { body: { padding: '20px 24px' } },
+      content: (
+        <div>
+          <p>分支 {branch} 在以下远程仓库中都存在，请确认要推送到的远程仓库：</p>
+          <Select
+            style={{ width: '100%' }}
+            value={selectedRemote || undefined}
+            placeholder="请选择远程仓库"
+            onChange={(value) => { selectedRemote = value; }}
+            options={options}
+          />
+        </div>
+      ),
+      footer: (
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
+          <Button onClick={() => { destroy(); resolve(null); }}>
+            跳过该分支
+          </Button>
+          <Button type="primary" onClick={() => {
+            if (!selectedRemote) {
+              message.error('请选择远程仓库');
+              return;
+            }
+            destroy();
+            resolve(selectedRemote);
+          }}>
+            确认
+          </Button>
+        </div>
+      ),
+      closable: false,
+      maskClosable: false
+    });
+  });
+};
+
+/**
+ * 解析目标分支所属的远程仓库与远程分支名（custom 模式的所有操作共用）。
+ * 识别顺序由主进程完成：upstream 配置 → 远程跟踪引用；多个远程仓库都有同名分支时
+ * 弹窗让用户选一次；识别不到时回退 origin（提测/Bug提测/入库等固定 origin 的模式无需调用）。
+ * @param {string} branch - 目标分支名
+ * @param {string} [logPrefix] - 日志前缀，便于区分调用方
+ * @returns {Promise<{remote: string, remoteBranch: string, source: string}|null>} null 表示用户取消（跳过该分支）
+ */
+export const resolveBranchTargetForBranch = async (branch, logPrefix = 'resolveBranchTarget') => {
+  let resolved = null;
+  try {
+    resolved = await window.electronAPI.git.resolvePushTarget(branch);
+  } catch (e) {
+    console.warn(`[${logPrefix}] 解析 ${branch} 的远程仓库失败: ${e.message}，回退 origin`);
+    return { remote: 'origin', remoteBranch: branch, source: 'fallback' };
+  }
+
+  if (resolved?.ok) {
+    console.log(`[${logPrefix}] ${branch} 的远程仓库已识别(${resolved.source}): ${resolved.remote}/${resolved.remoteBranch}`);
+    return { remote: resolved.remote, remoteBranch: resolved.remoteBranch, source: resolved.source };
+  }
+
+  if (resolved?.source === 'ambiguous') {
+    const chosen = await promptRemoteSelectForBranch({ branch, candidates: resolved.candidates });
+    if (!chosen) {
+      return null;
+    }
+    console.log(`[${logPrefix}] 用户选择 ${branch} 的远程仓库: ${chosen}`);
+    return { remote: chosen, remoteBranch: branch, source: 'manual' };
+  }
+
+  console.warn(`[${logPrefix}] 无法识别 ${branch} 的远程仓库(${resolved?.source || 'unknown'})，回退 origin`);
+  return { remote: 'origin', remoteBranch: branch, source: 'fallback' };
 };
 
 // 从提交记录中提取问题单号

@@ -79,6 +79,107 @@ async function resolveBranchRemote(git, branch, override) {
   };
 }
 
+/**
+ * 解析「指定分支（custom）」模式下目标分支的推送目标（远程仓库 + 远程分支名）。
+ *
+ * 识别顺序（越靠前越可靠）：
+ *   1. 输入本身是远程跟踪引用（remotes/<remote>/<branch>）：用户已明确指定，直接采用；
+ *   2. 本地分支的 upstream 配置（Fork 等工具拉取分支时由 Git 自动写入，
+ *      分支名与远程不一致时也能正确识别，因为 merge 里存的是完整 ref）；
+ *   3. 各远程仓库的跟踪引用中唯一存在同名分支的 remote；
+ *   4. 多个 remote 都有同名分支 → ambiguous，由界面让用户选一次；
+ *   5. 仍无法确定 → none，由调用方回退 origin。
+ *
+ * 不发起任何网络请求，全部基于本地已有引用（假定远程分支存在，存在性由后续 fetch 校验）。
+ */
+async function resolvePushTarget(git, branch) {
+  const remoteNames = (await git.getRemotes()).map((r) => r.name);
+  if (remoteNames.length === 0) {
+    return {
+      ok: false,
+      source: 'no-remote',
+      candidates: [],
+      error: '当前项目未配置任何远程仓库，无法确定推送目标'
+    };
+  }
+
+  // 1. 显式的远程跟踪引用形式：remotes/<remote>/<branch>
+  const explicit = branch.match(/^remotes\/([^/]+)\/(.+)$/);
+  if (explicit && remoteNames.includes(explicit[1])) {
+    return {
+      ok: true,
+      source: 'explicit',
+      remote: explicit[1],
+      remoteBranch: explicit[2],
+      candidates: []
+    };
+  }
+
+  // 2. 本地分支的 upstream 配置
+  let upstream = null;
+  try {
+    upstream = await getBranchUpstream(git, branch);
+  } catch (e) {
+    console.debug(`[resolvePushTarget] 读取分支 ${branch} 的 upstream 失败: ${e.message}`);
+  }
+  if (upstream && remoteNames.includes(upstream.remote)) {
+    return {
+      ok: true,
+      source: 'upstream',
+      remote: upstream.remote,
+      remoteBranch: upstream.remoteBranch,
+      candidates: []
+    };
+  }
+
+  // 3. 在各远程仓库的跟踪引用里查找同名分支
+  let refs = '';
+  try {
+    refs = await git.raw(['for-each-ref', '--format=%(refname)', 'refs/remotes/']);
+  } catch (e) {
+    console.debug(`[resolvePushTarget] 读取 refs/remotes 失败: ${e.message}`);
+  }
+
+  const candidates = [];
+  for (const line of refs.split('\n').map((s) => s.trim()).filter(Boolean)) {
+    if (!line.startsWith('refs/remotes/')) continue;
+    const rest = line.slice('refs/remotes/'.length);
+    const slash = rest.indexOf('/');
+    if (slash <= 0) continue;
+    const remote = rest.slice(0, slash);
+    const remoteBranch = rest.slice(slash + 1);
+    // refs/remotes/<remote>/HEAD 是符号引用，不是真实分支，跳过
+    if (remoteBranch === 'HEAD') continue;
+    if (remoteBranch === branch && remoteNames.includes(remote) && !candidates.includes(remote)) {
+      candidates.push(remote);
+    }
+  }
+
+  if (candidates.length === 1) {
+    return {
+      ok: true,
+      source: 'remote-ref',
+      remote: candidates[0],
+      remoteBranch: branch,
+      candidates
+    };
+  }
+  if (candidates.length > 1) {
+    return {
+      ok: false,
+      source: 'ambiguous',
+      candidates,
+      error: `多个远程仓库都存在分支 ${branch}，请选择要推送到的远程仓库`
+    };
+  }
+  return {
+    ok: false,
+    source: 'none',
+    candidates: [],
+    error: `无法确定分支 ${branch} 所属的远程仓库`
+  };
+}
+
 module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath }) {
   ipcMain.handle('git-get-branches', async () => {
     const timestamp = formatTimestamp();
@@ -390,6 +491,15 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath 
     }
   });
 
+  // 解析自定义分支的推送目标（远程仓库 + 远程分支名），供 custom 模式使用
+  ipcMain.handle('git-resolve-push-target', async (event, branch) => {
+    if (!getGit()) throw new Error('未打开项目');
+    const resolved = await resolvePushTarget(getGit(), branch);
+    console.debug(`[git-resolve-push-target] ${branch} → source=${resolved.source}` +
+      (resolved.ok ? ` ${resolved.remote}/${resolved.remoteBranch}` : ` ${resolved.error}`));
+    return resolved;
+  });
+
   // 强制使用目标分支所属远程仓库覆盖本地分支：
   // fetch <remote> <remoteBranch> + reset --hard <remote>/<remoteBranch>
   // 目标分支的远程仓库按本地分支的 upstream 解析（不一定是 origin），让本地分支内容
@@ -606,11 +716,13 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath 
     return { success: true };
   });
 
-  ipcMain.handle('git-check-branch-name-conflict', async (event, branchName) => {
+  // 检查远程是否已存在同名分支或路径前缀冲突；remote 未指定时回退 origin
+  ipcMain.handle('git-check-branch-name-conflict', async (event, branchName, remote = 'origin') => {
     if (!getGit()) throw new Error('未打开项目');
     try {
       const git = getGit();
-      const result = await git.raw(['ls-remote', '--heads', 'origin']);
+      const targetRemote = remote || 'origin';
+      const result = await git.raw(['ls-remote', '--heads', targetRemote]);
       const remoteBranches = result
         .trim()
         .split('\n')
@@ -664,17 +776,18 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath 
     }
   });
 
-  ipcMain.handle('git-fetch-branch', async (event, branchName) => {
+  ipcMain.handle('git-fetch-branch', async (event, branchName, remoteName = 'origin') => {
     if (!getGit()) throw new Error('未打开项目');
+    const targetRemote = remoteName || 'origin';
     try {
       const git = getGit();
       // 预检远程分支是否存在
-      const remote = await git.raw(['ls-remote', '--heads', 'origin', branchName]);
+      const remote = await git.raw(['ls-remote', '--heads', targetRemote, branchName]);
       if (!remote || !remote.trim()) {
-        console.debug(`[git-fetch-branch] 远程分支不存在: origin/${branchName}，跳过拉取`);
+        console.debug(`[git-fetch-branch] 远程分支不存在: ${targetRemote}/${branchName}，跳过拉取`);
         return { success: true, remoteExists: false };
       }
-      await git.raw(['fetch', 'origin', branchName]);
+      await git.raw(['fetch', targetRemote, branchName]);
       return { success: true, remoteExists: true };
     } catch (error) {
       console.error(`[git-fetch-branch] 拉取远程分支 ${branchName} 失败: ${error.message}`);
@@ -701,10 +814,10 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath 
     }
   });
 
-  ipcMain.handle('git-delete-remote-branch', async (event, branchName) => {
+  ipcMain.handle('git-delete-remote-branch', async (event, branchName, remote = 'origin') => {
     if (!getGit()) throw new Error('未打开项目');
     try {
-      await getGit().push(['origin', '--delete', branchName]);
+      await getGit().push([remote || 'origin', '--delete', branchName]);
       return { success: true };
     } catch (error) {
       console.error(`[git-delete-remote-branch] 删除远程分支 ${branchName} 失败:`, error.message);
@@ -794,11 +907,12 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath 
     return { success: true };
   });
 
-  ipcMain.handle('git-get-remote-url', async () => {
+  ipcMain.handle('git-get-remote-url', async (event, remoteName = 'origin') => {
     if (!getGit()) throw new Error('未打开项目');
     const remotes = await getGit().getRemotes(true);
-    const origin = remotes.find(r => r.name === 'origin');
-    return origin ? origin.refs.fetch : '';
+    const target = remotes.find(r => r.name === (remoteName || 'origin'))
+      || remotes.find(r => r.name === 'origin');
+    return target ? (target.refs.fetch || target.refs.push || '') : '';
   });
 
   ipcMain.handle('git-commit-exists', async (event, branch, commitHash) => {
@@ -818,14 +932,15 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath 
     }
   });
 
-  ipcMain.handle('git-check-commits-in-branch', async (event, branch, commitSubjects) => {
+  ipcMain.handle('git-check-commits-in-branch', async (event, branch, commitSubjects, remote = 'origin') => {
     const timestamp = formatTimestamp();
-    console.debug(`[${timestamp}] [git-check-commits-in-branch] 通过commit信息检查提交是否存在: origin/${branch}`);
+    const targetRemote = remote || 'origin';
+    console.debug(`[${timestamp}] [git-check-commits-in-branch] 通过commit信息检查提交是否存在: ${targetRemote}/${branch}`);
 
     if (!getGit()) throw new Error('未打开项目');
 
     try {
-      const logOutput = await getGit().raw(['log', `origin/${branch}`, '--format=%s', '-n', '5000']);
+      const logOutput = await getGit().raw(['log', `${targetRemote}/${branch}`, '--format=%s', '-n', '5000']);
       const existingSubjects = new Set(logOutput.split('\n').filter(Boolean));
 
       const result = {};
