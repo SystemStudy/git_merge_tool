@@ -44,32 +44,41 @@ contextBridge.exposeInMainWorld('electronAPI', {
     deleteLocalBranch: (branchName, force) => ipcRenderer.invoke('git-delete-local-branch', branchName, force),
     deleteRemoteBranch: (branchName, remote) => ipcRenderer.invoke('git-delete-remote-branch', branchName, remote),
     hasUncommittedChanges: () => ipcRenderer.invoke('git-has-uncommitted-changes'),
-    getUnmergedFiles: () => ipcRenderer.invoke('git-get-unmerged-files'),
-    checkHasNewCommits: (targetBranch) => ipcRenderer.invoke('git-check-has-new-commits', targetBranch),
+    getUnmergedFiles: (cwd) => ipcRenderer.invoke('git-get-unmerged-files', cwd),
+    checkHasNewCommits: (targetBranch, cwd) => ipcRenderer.invoke('git-check-has-new-commits', targetBranch, cwd),
     stashCreate: (message) => ipcRenderer.invoke('git-stash-create', message),
     stashPop: () => ipcRenderer.invoke('git-stash-pop'),
     getRemoteUrl: (remoteName) => ipcRenderer.invoke('git-get-remote-url', remoteName),
     commitExists: (branch, commitHash) => ipcRenderer.invoke('git-commit-exists', branch, commitHash),
     checkCommitsInBranch: (branch, commitSubjects, remote) => ipcRenderer.invoke('git-check-commits-in-branch', branch, commitSubjects, remote),
-    cherryPickSingle: (sha) => ipcRenderer.invoke('git-cherry-pick-single', sha),
-    cherryPickContinue: () => ipcRenderer.invoke('git-cherry-pick-continue'),
-    cherryPickAbort: () => ipcRenderer.invoke('git-cherry-pick-abort'),
-    amendAuthor: (authorName, authorEmail) => ipcRenderer.invoke('git-amend-author', authorName, authorEmail),
+    cherryPickSingle: (sha, cwd) => ipcRenderer.invoke('git-cherry-pick-single', sha, cwd),
+    cherryPickContinue: (cwd) => ipcRenderer.invoke('git-cherry-pick-continue', cwd),
+    cherryPickAbort: (cwd) => ipcRenderer.invoke('git-cherry-pick-abort', cwd),
+    resetHard: (sha, cwd) => ipcRenderer.invoke('git-reset-hard', sha, cwd),
+    amendAuthor: (authorName, authorEmail, cwd) => ipcRenderer.invoke('git-amend-author', authorName, authorEmail, cwd),
     detectVersion: (targetBranch, commitMessage, remote) => ipcRenderer.invoke('git-detect-version', targetBranch, commitMessage, remote),
     checkBranchNameConflict: (branchName, remote) => ipcRenderer.invoke('git-check-branch-name-conflict', branchName, remote),
     fetchBranch: (branchName, remote) => ipcRenderer.invoke('git-fetch-branch', branchName, remote),
-    getConflictFileVersions: (filePaths) => ipcRenderer.invoke('git-get-conflict-file-versions', filePaths),
-    writeFileAndStage: (files) => ipcRenderer.invoke('git-write-file-and-stage', files),
+    getConflictFileVersions: (filePaths, cwd) => ipcRenderer.invoke('git-get-conflict-file-versions', filePaths, cwd),
+    writeFileAndStage: (files, cwd) => ipcRenderer.invoke('git-write-file-and-stage', files, cwd),
     getProjectPath: () => ipcRenderer.invoke('git-get-project-path'),
     // 版本基线替换 / squash 相关
-    getHeadSha: () => ipcRenderer.invoke('git-get-head-sha'),
-    readPomParentVersion: () => ipcRenderer.invoke('git-read-pom-parent-version'),
-    listChangedJavaFiles: (beforePickSha) => ipcRenderer.invoke('git-list-changed-java-files', beforePickSha),
-    applyVersionReplacement: (params) => ipcRenderer.invoke('git-apply-version-replacement', params),
-    squashIntoParent: (params) => ipcRenderer.invoke('git-squash-into-parent', params),
+    getHeadSha: (cwd) => ipcRenderer.invoke('git-get-head-sha', cwd),
+    // 取两个提交之间的统一 diff（AI 冲突处理结果复核时展示实际改动）
+    getDiff: (params, cwd) => ipcRenderer.invoke('git-get-diff', params, cwd),
+    readPomParentVersion: (cwd) => ipcRenderer.invoke('git-read-pom-parent-version', cwd),
+    listChangedJavaFiles: (beforePickSha, cwd) => ipcRenderer.invoke('git-list-changed-java-files', beforePickSha, cwd),
+    applyVersionReplacement: (params, cwd) => ipcRenderer.invoke('git-apply-version-replacement', params, cwd),
+    squashIntoParent: (params, cwd) => ipcRenderer.invoke('git-squash-into-parent', params, cwd),
     checkBehind: (branch) => ipcRenderer.invoke('git-check-behind', branch),
     mergeContinue: () => ipcRenderer.invoke('git-merge-continue'),
-    mergeAbort: () => ipcRenderer.invoke('git-merge-abort')
+    mergeAbort: () => ipcRenderer.invoke('git-merge-abort'),
+    // 多分支并行遴选：临时工作区（worktree）生命周期与免 checkout 推送
+    createWorktree: (params) => ipcRenderer.invoke('git-worktree-add', params),
+    removeWorktree: (params) => ipcRenderer.invoke('git-worktree-remove', params),
+    pruneWorktrees: () => ipcRenderer.invoke('git-worktree-prune'),
+    pushRef: (params) => ipcRenderer.invoke('git-push-ref', params),
+    updateBranchRef: (params) => ipcRenderer.invoke('git-update-branch-ref', params)
   },
 
   // GitLab操作
@@ -114,8 +123,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getPromptTemplate: () => ipcRenderer.invoke('ai-get-prompt-template'),
     testConnectivity: (toolId) => ipcRenderer.invoke('ai-test-connectivity', toolId),
     resolveConflicts: (payload) => ipcRenderer.invoke('ai-resolve-conflicts', payload),
-    cancelResolve: () => ipcRenderer.invoke('ai-cancel-resolve'),
-    revertConflicts: (files) => ipcRenderer.invoke('ai-revert-conflicts', files)
+    cancelResolve: (taskId) => ipcRenderer.invoke('ai-cancel-resolve', taskId),
+    revertConflicts: (files, cwd) => ipcRenderer.invoke('ai-revert-conflicts', files, cwd)
   },
 
   // 系统操作

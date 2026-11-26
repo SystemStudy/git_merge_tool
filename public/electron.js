@@ -15,6 +15,7 @@ const registerRemoteRepoHandlers = require('./ipc-handlers/ipc-remote-repos');
 const registerVersionJsonHandlers = require('./ipc-handlers/ipc-version-json');
 const registerUpdaterHandlers = require('./ipc-handlers/ipc-updater');
 const registerAiConflictHandlers = require('./ipc-handlers/ipc-ai-conflict');
+const registerWorktreeHandlers = require('./ipc-handlers/ipc-worktree');
 const projectStore = require('./project-store');
 
 initLogger();
@@ -38,6 +39,8 @@ const store = new Store({
       defaultDeleteSourceEnabled: true,
       authorReplaceEmail: '',        // author 邮箱不合规时的默认替换邮箱
       themeColor: '#4F46E5',
+      // 多分支冲突 AI 并行处理的最大并发数（1-4），默认 2 以免触发接口限流
+      aiConflictConcurrency: 2,
     }
   }
 });
@@ -67,6 +70,11 @@ let mainWindow = null;
 let currentGit = null;
 let currentProjectPath = null;
 let updateController = null; // 自动更新控制器（ipc-updater 注册后赋值）
+
+// 多分支并行遴选时创建的临时工作区（git worktree）路径登记表。
+// 只允许对这些路径做 git 操作与删除，避免渲染进程误传任意目录。
+const worktreeRegistry = new Set();
+const { normalizePath, findRegisteredPath, worktreeRoot } = require('./ipc-handlers/ipc-worktree');
 
 function formatTimestamp() {
   const now = new Date();
@@ -136,6 +144,89 @@ function createWindow() {
   });
 }
 
+/**
+ * 解析 git 实例：cwd 为空或就是主仓库时返回主实例；
+ * 只有本会话登记过的 worktree 路径才允许创建独立实例（防止任意目录操作）。
+ */
+function getGitAt(cwd) {
+  if (!cwd) return currentGit;
+  if (currentProjectPath && normalizePath(cwd) === normalizePath(currentProjectPath)) {
+    return currentGit;
+  }
+  const registered = findRegisteredPath(worktreeRegistry, cwd);
+  if (!registered) {
+    console.warn(`[getGitAt] 未登记的临时工作区路径，回退主仓库: ${cwd}`);
+    return currentGit;
+  }
+  return createGitInstance(registered);
+}
+
+/** 把渲染进程传入的 cwd 收敛到合法的项目/临时工作区路径 */
+function resolveWorktreeCwd(cwd) {
+  if (!cwd) return currentProjectPath;
+  const registered = findRegisteredPath(worktreeRegistry, cwd);
+  if (registered) return registered;
+  if (currentProjectPath && normalizePath(cwd) === normalizePath(currentProjectPath)) return currentProjectPath;
+  console.warn(`[resolveWorktreeCwd] 未登记的路径，回退主仓库: ${cwd}`);
+  return currentProjectPath;
+}
+
+/** 切换/关闭项目前清理遗留的临时工作区（先 prune 再删目录） */
+async function disposeWorktrees() {
+  if (worktreeRegistry.size === 0) return;
+  try {
+    if (currentGit) await currentGit.raw(['worktree', 'prune']);
+  } catch {
+    // 忽略：旧项目可能已被移动/删除
+  }
+  for (const wtPath of worktreeRegistry) {
+    try {
+      await fsPromises.rm(wtPath, { recursive: true, force: true });
+    } catch {
+      // 忽略：交给系统临时目录清理
+    }
+  }
+  worktreeRegistry.clear();
+}
+
+/**
+ * 清理磁盘上遗留的临时工作区目录。
+ *
+ * 应用被强制关闭/崩溃时，并行遴选创建的 worktree 来不及走移除流程，
+ * 会在临时目录里留下完整的一份工作区副本，同时 .git/worktrees 里残留元数据
+ * （残留元数据还会让后续 worktree 操作报 "already registered"）。
+ * 每次打开项目时兜底清理一次，只动本工具自己的 worktreeRoot。
+ */
+async function cleanupOrphanWorktrees() {
+  const root = worktreeRoot();
+  let entries = [];
+  try {
+    if (!fs.existsSync(root)) return;
+    entries = fs.readdirSync(root);
+  } catch {
+    return;
+  }
+  if (entries.length === 0) return;
+
+  // 先让 git 忘掉已失效的工作区记录（元数据残留会导致后续 add 失败）
+  try {
+    if (currentGit) await currentGit.raw(['worktree', 'prune']);
+  } catch {
+    // 忽略：仓库可能已不可用
+  }
+
+  let removed = 0;
+  for (const name of entries) {
+    try {
+      await fsPromises.rm(path.join(root, name), { recursive: true, force: true });
+      removed += 1;
+    } catch {
+      // 忽略：文件可能仍被占用，留给系统临时目录清理
+    }
+  }
+  console.debug(`[cleanupOrphanWorktrees] 已清理 ${removed}/${entries.length} 个遗留临时工作区`);
+}
+
 // 创建绑定到指定项目路径的 simple-git 实例（各模块共用的超时与环境配置）
 function createGitInstance(projectPath) {
   return simpleGit(projectPath, {
@@ -159,6 +250,9 @@ async function openProject(projectPath) {
   console.debug(`[${timestamp}] [openProject] 开始打开项目: ${projectPath}`);
 
   try {
+    // 切换项目前清理上一项目遗留的临时工作区
+    await disposeWorktrees();
+
     // 检查是否为Git仓库
     console.debug(`[${timestamp}] [openProject] 检查是否为Git仓库...`);
     const isGitRepo = await checkGitRepository(projectPath);
@@ -173,6 +267,9 @@ async function openProject(projectPath) {
     console.debug(`[${timestamp}] [openProject] 初始化Git仓库...`);
     currentGit = createGitInstance(projectPath);
     currentProjectPath = projectPath;
+
+    // 兜底清理上次异常退出遗留的临时工作区（含 .git/worktrees 元数据）
+    await cleanupOrphanWorktrees();
 
     // 获取项目信息
     console.debug(`[${timestamp}] [openProject] 获取项目信息...`);
@@ -206,6 +303,9 @@ async function setActiveProject(projectPath) {
   console.debug(`[${timestamp}] [setActiveProject] 切换激活项目: ${projectPath}`);
 
   try {
+    // 切换激活项目前清理上一项目遗留的临时工作区
+    await disposeWorktrees();
+
     // 项目已在本会话中打开过，通常无需重新校验；
     // 仍做一次轻量校验，防止项目目录在页签存活期间被删除导致后续操作指向无效路径
     const isGitRepo = await checkGitRepository(projectPath);
@@ -284,8 +384,8 @@ function setupIpcHandlers() {
   const getProjectPath = () => currentProjectPath;
 
   // 注册各模块 IPC handlers
-  registerGitHandlers(ipcMain, { getGit, getProjectPath });
-  registerGitVersionHandlers(ipcMain, { getGit, getProjectPath });
+  registerGitHandlers(ipcMain, { getGit, getProjectPath, getGitAt });
+  registerGitVersionHandlers(ipcMain, { getGit, getProjectPath, getGitAt });
   registerGitLabHandlers(ipcMain, { getGit, getProjectPath });
   registerSystemHandlers(ipcMain, {
     mainWindow,
@@ -298,9 +398,16 @@ function setupIpcHandlers() {
   });
   registerRemoteRepoHandlers(ipcMain, { getGit });
   registerVersionJsonHandlers(ipcMain, { getGit, getProjectPath });
+  registerWorktreeHandlers(ipcMain, {
+    getGit,
+    getProjectPath,
+    registry: worktreeRegistry
+  });
   registerAiConflictHandlers(ipcMain, {
     getGit,
     getProjectPath,
+    getGitAt,
+    resolveWorktreeCwd,
     getWindow: () => mainWindow
   });
   updateController = registerUpdaterHandlers(ipcMain, {

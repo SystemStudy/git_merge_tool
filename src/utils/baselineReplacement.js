@@ -14,8 +14,9 @@ import { message } from 'antd';
  * @param {Function} [args.setProgress] 进度文案更新回调 (statusText) => void
  * @param {string|null} args.currentV 源项目根 pom 归一化版本（遴选前读取，由调用方提供）
  * @param {string|null} args.targetV 目标分支 pom 归一化版本（从目标分支 pom 读取，优先于全局配置匹配）
+ * @param {string} [args.cwd] 临时工作区目录（并行遴选时传入；为空表示主仓库）
  */
-export async function applyBaselineReplacementAndSquash({ beforePickSha, targetBranch, setProgress, currentV, targetV: inputTargetV }) {
+export async function applyBaselineReplacementAndSquash({ beforePickSha, targetBranch, setProgress, currentV, targetV: inputTargetV, cwd = null }) {
   const logTag = `[applyBaselineReplacementAndSquash:${targetBranch}]`;
   try {
     // 1. 当前版本（由调用方在遴选前读源 pom 提供）
@@ -44,7 +45,7 @@ export async function applyBaselineReplacementAndSquash({ beforePickSha, targetB
     }
 
     // 4. 列出本次遴选改动的 .java 文件
-    const listRes = await window.electronAPI.git.listChangedJavaFiles(beforePickSha);
+    const listRes = await window.electronAPI.git.listChangedJavaFiles(beforePickSha, cwd);
     if (!listRes.success || !listRes.files || listRes.files.length === 0) {
       console.log(`${logTag} 无 .java 改动文件，跳过`);
       return { skipped: 'no-java-files' };
@@ -52,7 +53,7 @@ export async function applyBaselineReplacementAndSquash({ beforePickSha, targetB
 
     // 5. 进度提示 + 应用替换
     if (setProgress) setProgress('检测到存在跨版本合并需要替换的内容，正在自动替换');
-    const rep = await window.electronAPI.git.applyVersionReplacement({ files: listRes.files, direction });
+    const rep = await window.electronAPI.git.applyVersionReplacement({ files: listRes.files, direction }, cwd);
     if (!rep.success) {
       console.warn(`${logTag} 替换失败: ${rep.error}`);
       return { skipped: 'replace-failed', error: rep.error };
@@ -63,7 +64,7 @@ export async function applyBaselineReplacementAndSquash({ beforePickSha, targetB
     }
 
     // 6. squash into parent（合并进最后一个遴选 commit）
-    const sq = await window.electronAPI.git.squashIntoParent({ beforePickSha });
+    const sq = await window.electronAPI.git.squashIntoParent({ beforePickSha }, cwd);
     if (!sq.success) {
       message.warning(`跨版本替换已应用，但 squash 合并失败（已回退），将推送未压缩版本: ${sq.error}`);
       return { skipped: 'squash-failed', error: sq.error };

@@ -7,7 +7,7 @@
  *   因为装了不等于能用（未登录、令牌过期、内网不可达都会失败）。
  */
 import React, { useState, useEffect, useCallback } from 'react';
-import { Button, Tag, Space, Alert, Spin, Typography, Divider, Input, message } from 'antd';
+import { Button, Tag, Space, Alert, Spin, Typography, Divider, Input, InputNumber, message } from 'antd';
 import { ReloadOutlined, ApiOutlined, CheckCircleOutlined, UndoOutlined } from '@ant-design/icons';
 import { formatAiIpcError } from '../utils/aiHelpers';
 
@@ -33,8 +33,10 @@ const INSTALL_HINTS = {
  * @param {Object} props
  * @param {string} props.aiPrompt - 用户附加要求（受控，由 SettingsForm 持有，随「保存设置」一起提交）
  * @param {Function} props.onAiPromptChange - 修改附加要求
+ * @param {number} props.concurrency - 多分支冲突并行处理的并发数
+ * @param {Function} props.onConcurrencyChange - 修改并发数
  */
-const AgentSettingsPanel = ({ aiPrompt = '', onAiPromptChange }) => {
+const AgentSettingsPanel = ({ aiPrompt = '', onAiPromptChange, concurrency = 2, onConcurrencyChange }) => {
   const [tools, setTools] = useState([]);
   const [detecting, setDetecting] = useState(false);
   const [detectError, setDetectError] = useState('');
@@ -241,6 +243,38 @@ const AgentSettingsPanel = ({ aiPrompt = '', onAiPromptChange }) => {
           </div>
         }
       />
+
+      <Divider />
+
+      {/* 多分支冲突并行处理的并发数 */}
+      <div>
+        <Space size={8} style={{ marginBottom: 6 }}>
+          <Text strong style={{ fontSize: 15 }}>多分支并行处理</Text>
+          {Number(concurrency) > 1
+            ? <Tag color="blue">并行 {concurrency} 个分支</Tag>
+            : <Tag>串行处理</Tag>}
+        </Space>
+
+        <Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 8 }}>
+          多个目标分支同时存在冲突时，每个分支会在独立的临时工作区（git worktree）里由 AI 并行处理，
+          互不影响，总耗时从「逐个累加」变为「取最慢分支」。
+          并发数越高越快，但同时运行的 AI 实例也越多，可能触发接口限流；推荐保持 2。
+        </Paragraph>
+
+        <Space>
+          <Text>同时处理的分支数</Text>
+          <InputNumber
+            min={1}
+            max={4}
+            value={Math.max(1, Math.min(Number(concurrency) || 2, 4))}
+            onChange={(value) => onConcurrencyChange?.(value || 1)}
+          />
+          <Text type="secondary">（1 = 串行，建议 2，最大 4）</Text>
+        </Space>
+        <div style={{ marginTop: 8, fontSize: 12, color: '#8c8c8c' }}>
+          修改后点下方「保存设置」生效。
+        </div>
+      </div>
 
       <Divider />
 

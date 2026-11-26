@@ -5,6 +5,8 @@ import {
 import {
   BranchesOutlined, CopyOutlined, SearchOutlined, CheckCircleOutlined
 } from '@ant-design/icons';
+import { parseUnifiedDiff } from '../utils/diffParse';
+import { FileDiff } from './DiffView';
 
 const { Search } = Input;
 
@@ -378,7 +380,7 @@ export function ConflictResolveModal({
  * 实时展示 CLI 输出，让用户看清 AI 正在做什么；支持取消
  */
 export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert, reverting }) {
-  const { visible, toolLabel, activities, finished, error, summary, cost, canRevert, fileNotes } = aiResolve;
+  const { visible, toolLabel, branch, batchMode, activities, finished, error, summary, cost, canRevert, fileNotes, mode, branches } = aiResolve;
   const outputRef = React.useRef(null);
   const list = activities || [];
   //  elapsed 兜底：即使活动事件没能送达，用户也能看出 AI 正在跑而不是卡死
@@ -399,6 +401,98 @@ export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert,
       outputRef.current.scrollTop = outputRef.current.scrollHeight;
     }
   }, [list.length]);
+
+  // ===== 并行模式：多个分支各自在独立工作区里同时处理 =====
+  // 这里只展示每个分支的状态与最近活动，完整过程点开对应分支查看
+  if (mode === 'parallel') {
+    const statusMeta = {
+      pending: { text: '等待中', color: 'default' },
+      running: { text: '处理中', color: 'processing' },
+      done: { text: '已完成', color: 'success' },
+      failed: { text: '失败', color: 'error' },
+    };
+
+    return (
+      <Modal
+        title={`AI 并行解决冲突${toolLabel ? ` · ${toolLabel}` : ''}`}
+        open={visible}
+        closable={false}
+        maskClosable={false}
+        zIndex={2500}
+        footer={[
+          !finished ? (
+            <Button key="cancel" danger onClick={onCancel}>
+              取消全部
+            </Button>
+          ) : null,
+        ].filter(Boolean)}
+        width={760}
+      >
+        <div style={{ padding: '4px 0' }}>
+          <div style={{ color: '#8c8c8c', fontSize: 13, marginBottom: 12 }}>
+            每个冲突分支都在自己的临时工作区里并行处理，互不影响，请勿关闭窗口。
+          </div>
+          {(branches || []).map((item) => {
+            const status = statusMeta[item.status] || statusMeta.pending;
+            const recent = (item.activities || []).slice(-3);
+            return (
+              <div
+                key={item.branch}
+                style={{
+                  border: '1px solid #f0f0f0',
+                  borderRadius: 8,
+                  padding: '10px 12px',
+                  marginBottom: 10,
+                  background: '#fafafa',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  {item.status === 'running' ? <Spin size="small" /> : null}
+                  <span style={{ fontFamily: 'Monaco, Consolas, monospace', fontWeight: 600, fontSize: 13 }}>
+                    {item.branch}
+                  </span>
+                  <Tag color={status.color}>{status.text}</Tag>
+                  {typeof item.cost === 'number' ? (
+                    <span style={{ color: '#8c8c8c', fontSize: 12 }}>${item.cost.toFixed(4)}</span>
+                  ) : null}
+                </div>
+
+                {item.error ? (
+                  <div style={{ color: '#ff4d4f', fontSize: 13, marginTop: 6, whiteSpace: 'pre-wrap' }}>
+                    {item.error}
+                  </div>
+                ) : null}
+
+                {item.status === 'running' && recent.length > 0 ? (
+                  <div
+                    style={{
+                      marginTop: 8,
+                      maxHeight: 110,
+                      overflow: 'auto',
+                      background: '#fff',
+                      border: '1px solid #f0f0f0',
+                      borderRadius: 6,
+                      padding: '8px 10px',
+                    }}
+                  >
+                    {recent.map((activity, index) => (
+                      <AiActivityLine key={index} kind={activity.kind} text={activity.text} />
+                    ))}
+                  </div>
+                ) : null}
+
+                {item.status === 'done' && item.summary ? (
+                  <div style={{ marginTop: 6, fontSize: 13, color: '#3f3f46', whiteSpace: 'pre-wrap' }}>
+                    {item.summary}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      </Modal>
+    );
+  }
 
   const notes = (fileNotes || []).filter((note) => note && (note.detail || note.path));
   const collapseItems = notes.map((note, index) => ({
@@ -431,15 +525,17 @@ export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert,
             撤销 AI 改动
           </Button>
         ) : null,
-        finished ? (
+        // 批量处理时弹窗全程复用，单个分支完成后不由用户关闭（整批结束由流程统一关闭）
+        finished && !batchMode ? (
           <Button key="close" type="primary" onClick={onClose}>
             关闭
           </Button>
-        ) : (
+        ) : null,
+        !finished ? (
           <Button key="cancel" danger onClick={onCancel}>
-            取消
+            {batchMode ? '跳过此分支' : '取消'}
           </Button>
-        ),
+        ) : null,
       ].filter(Boolean)}
       width={760}
     >
@@ -447,9 +543,16 @@ export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert,
         {/* 执行中：实时活动流（思考 / 工具调用 / 回答），让用户感知 AI 在工作 */}
         {!finished && (
           <>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, marginBottom: 12 }}>
               <Spin size="small" />
-              <span style={{ color: '#1890ff', fontSize: 13 }}>
+              <span style={{ color: '#1890ff', fontSize: 13, lineHeight: 1.7 }}>
+                {branch && (
+                  <>
+                    正在处理分支{' '}
+                    <span style={{ fontFamily: 'Monaco, Consolas, monospace', fontWeight: 600 }}>{branch}</span>
+                    <br />
+                  </>
+                )}
                 AI 正在分析冲突文件并写回合并结果（已运行 {elapsed} 秒），请勿关闭窗口...
               </span>
             </div>
@@ -490,7 +593,7 @@ export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert,
               message="AI 已处理完成，冲突文件已标记为已解决"
               description={
                 <div style={{ color: '#8c8c8c', fontSize: 12 }}>
-                  请复核改动后再点「确认」继续。
+                  请复核改动后再继续。
                   {typeof cost === 'number' ? ` 本次调用花费约 $${cost.toFixed(4)}。` : ''}
                 </div>
               }
@@ -557,6 +660,287 @@ function AiActivityLine({ kind, text }) {
         {text}
       </span>
     </div>
+  );
+}
+
+/**
+ * 文件状态标记：模仿 Git 客户端的单字母方块（M 修改 / A 新增 / D 删除 / R 重命名）
+ */
+function FileIcon({ status }) {
+  const MAP = {
+    added: { letter: 'A', color: '#389e0d' },
+    deleted: { letter: 'D', color: '#cf1322' },
+    renamed: { letter: 'R', color: '#d46b08' },
+    modified: { letter: 'M', color: '#0969da' },
+  };
+  const meta = MAP[status] || MAP.modified;
+  return (
+    <span
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        width: 16,
+        height: 16,
+        flexShrink: 0,
+        borderRadius: 3,
+        border: `1px solid ${meta.color}`,
+        color: meta.color,
+        fontSize: 10,
+        fontWeight: 700,
+        lineHeight: 1,
+        fontFamily: 'Monaco, Consolas, monospace',
+      }}
+    >
+      {meta.letter}
+    </span>
+  );
+}
+
+/**
+ * AI 冲突处理结果 Modal
+ * 多分支批量 AI 处理结束后，按分支分组展示每个分支的处理方案，并允许用户逐个撤回。
+ * 撤回只做标记（可反悔），点「继续」时才由调用方重置分支并重新遴选。
+ *
+ * 复核界面以「实际改动」为主：每个文件折叠项展开后显示 Git 风格 diff，
+ * AI 的文字说明降级为 diff 下方的补充理由。
+ *
+ * @param {Object} props
+ * @param {{visible: boolean, records: Array}} props.aiBranchResult - records 按分支聚合：
+ *        { branch, items: [{sha, success, summary, fileNotes, cost, toolLabel, error}],
+ *          failed, diffText, diffTruncated, noNewCommits, cancelled }
+ * @param {Function} props.onConfirm - (revertedBranches: string[]) => void
+ */
+export function AiBranchResultModal({ aiBranchResult, onConfirm }) {
+  const { visible, records = [] } = aiBranchResult || {};
+  const [reverted, setReverted] = React.useState([]);
+
+  // 提前把每个分支的 diff 解析好：map 里不能再调用 hook
+  const recordsWithDiff = React.useMemo(
+    () => records.map((record) => ({
+      ...record,
+      diffFiles: parseUnifiedDiff(record.diffText),
+    })),
+    [records],
+  );
+
+  React.useEffect(() => {
+    if (visible) {
+      setReverted([]);
+    }
+  }, [visible]);
+
+  const toggleRevert = (branch) => {
+    setReverted(prev => (prev.includes(branch) ? prev.filter(b => b !== branch) : [...prev, branch]));
+  };
+
+  const revertCount = reverted.length;
+
+  return (
+    <Modal
+      title="AI 冲突处理结果"
+      open={visible}
+      closable={false}
+      maskClosable={false}
+      zIndex={2600}
+      width={860}
+      footer={[
+        <Button key="continue" type="primary" onClick={() => onConfirm?.(reverted)}>
+          {revertCount > 0 ? `撤回 ${revertCount} 个分支并重新遴选` : '继续'}
+        </Button>,
+      ]}
+    >
+      <div style={{ padding: '4px 0' }}>
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="AI 已处理完全部冲突分支，请逐个复核"
+          description="对处理结果不满意的分支可以点「撤回」，撤回后该分支会重置到遴选前状态并重新遴选；已遴选成功的其他分支不受影响。撤回只是标记，点下方按钮后才真正执行。"
+        />
+
+        {recordsWithDiff.map((record) => {
+          const isReverted = reverted.includes(record.branch);
+          const failed = Boolean(record.failed);
+          // 该分支本来就已包含所选提交（或并行处理被取消），都不是「AI 失败」，
+          // 单独标记出来避免误导用户以为需要重试
+          const skipped = Boolean(record.noNewCommits);
+          const cancelledOnly = Boolean(record.cancelled);
+          const statusTag = skipped ? (
+            <Tag color="default">
+              {record.emptyAfterResolve
+                ? '冲突解决后与目标分支一致 · 无需合并'
+                : '该分支已包含所选提交 · 无需合并'}
+            </Tag>
+          ) : cancelledOnly ? (
+            <Tag color="default">已取消</Tag>
+          ) : failed ? (
+            <Tag color="red">AI 未能解决 · 将继续时重新遴选</Tag>
+          ) : isReverted ? (
+            <Tag color="orange">已撤回 · 将继续时重新遴选</Tag>
+          ) : (
+            <Tag color="green">AI 已解决</Tag>
+          );
+
+          // AI 的逐文件说明：按文件路径索引，作为 diff 的补充（解释「为什么这样合并」）
+          const noteByPath = new Map();
+          (record.items || []).forEach((item) => {
+            (item.fileNotes || []).forEach((note) => {
+              if (note && note.path) {
+                noteByPath.set(note.path, note.detail || '');
+              }
+            });
+          });
+
+          // 复核时以实际改动为主：每个文件一个折叠项，展开即 diff
+          const fileEntries = [];
+          const seenPaths = new Set();
+          for (const file of record.diffFiles || []) {
+            seenPaths.add(file.path);
+            fileEntries.push({ path: file.path, file, note: noteByPath.get(file.path) || '' });
+          }
+          // 只有说明、没有 diff 的文件（如未产生改动）也要列出，避免信息丢失
+          for (const [path, detail] of noteByPath) {
+            if (!seenPaths.has(path)) {
+              fileEntries.push({ path, file: null, note: detail });
+            }
+          }
+
+          const collapseItems = fileEntries.map((entry) => ({
+            key: entry.path,
+            label: (
+              <Space size={8} style={{ minWidth: 0 }}>
+                <FileIcon status={entry.file?.status} />
+                <span
+                  style={{
+                    fontFamily: 'Monaco, Consolas, monospace',
+                    fontSize: 13,
+                    wordBreak: 'break-all',
+                  }}
+                >
+                  {entry.path}
+                </span>
+                {entry.file ? (
+                  <span style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+                    <span style={{ color: '#389e0d' }}>+{entry.file.additions}</span>
+                    <span style={{ color: '#cf1322', marginLeft: 4 }}>-{entry.file.deletions}</span>
+                  </span>
+                ) : (
+                  <span style={{ fontSize: 12, color: '#8c8c8c', whiteSpace: 'nowrap' }}>
+                    （无改动）
+                  </span>
+                )}
+              </Space>
+            ),
+            children: (
+              <div>
+                {entry.file ? (
+                  <FileDiff file={entry.file} />
+                ) : (
+                  <div style={{ fontSize: 13, color: '#8c8c8c', padding: '6px 0' }}>
+                    该文件最终没有任何改动。
+                  </div>
+                )}
+                {/* AI 的合并理由放在 diff 下方，作为补充说明而不是主体 */}
+                {entry.note ? (
+                  <div
+                    style={{
+                      marginTop: 10,
+                      padding: '8px 10px',
+                      background: '#fafafa',
+                      borderLeft: '3px solid #d6e4ff',
+                      borderRadius: 4,
+                      fontSize: 12,
+                      lineHeight: 1.7,
+                      color: '#595959',
+                      whiteSpace: 'pre-wrap',
+                    }}
+                  >
+                    <div style={{ color: '#8c8c8c', marginBottom: 4 }}>AI 合并说明</div>
+                    {entry.note}
+                  </div>
+                ) : null}
+              </div>
+            ),
+          }));
+
+          const summaries = (record.items || [])
+            .filter(item => item.summary && !(item.fileNotes || []).length && !fileEntries.length)
+            .map(item => item.summary);
+
+          return (
+            <Card
+              key={record.branch}
+              size="small"
+              style={{
+                marginBottom: 12,
+                borderColor: failed ? '#ffccc7' : (isReverted || cancelledOnly) ? '#ffe7ba' : '#d9d9d9',
+                background: (isReverted || cancelledOnly) ? '#fffbf5' : '#fff',
+              }}
+              title={
+                <Space size={8} wrap>
+                  <span style={{ fontFamily: 'Monaco, Consolas, monospace', fontSize: 13 }}>{record.branch}</span>
+                  {statusTag}
+                </Space>
+              }
+              extra={
+                (failed || skipped) ? null : (
+                  <Button
+                    size="small"
+                    type={isReverted ? 'default' : 'primary'}
+                    danger={!isReverted}
+                    // ghost 的样式是为深色背景设计的：antd 里 default 态的 ghost 按钮
+                    // 文字与边框都取 colorBgContainer（浅色主题下是白色），
+                    // 放在浅色卡片上会变成白字白边、完全看不见。
+                    // 因此只在「撤回」（primary + danger，红字红框）时启用 ghost，
+                    // 「取消撤回」用普通描边按钮保证可读。
+                    ghost={!isReverted}
+                    onClick={() => toggleRevert(record.branch)}
+                  >
+                    {isReverted ? '取消撤回' : '撤回'}
+                  </Button>
+                )
+              }
+            >
+              {/* 并行处理时每分支的失败原因（AI 未解决、工作区创建失败等） */}
+              {record.error && !skipped && (
+                <Alert
+                  type={failed ? 'error' : 'warning'}
+                  showIcon
+                  message={record.error}
+                  style={{ marginBottom: 8 }}
+                />
+              )}
+
+              {(record.items || []).map((item, index) => (
+                <div key={index} style={{ marginBottom: index === record.items.length - 1 ? 0 : 10 }}>
+                  <div style={{ fontSize: 12, color: '#8c8c8c', marginBottom: 4 }}>
+                    提交 {item.sha ? item.sha.substring(0, 8) : ''}
+                    {item.toolLabel ? ` · ${item.toolLabel}` : ''}
+                    {typeof item.cost === 'number' ? ` · 花费约 $${item.cost.toFixed(4)}` : ''}
+                  </div>
+                  {item.success === false && item.error && (
+                    <Alert type="error" showIcon message={item.error} style={{ marginBottom: 8 }} />
+                  )}
+                </div>
+              ))}
+
+              {collapseItems.length > 0 ? (
+                <Collapse ghost size="small" items={collapseItems} defaultActiveKey={[]} />
+              ) : summaries.length > 0 ? (
+                <div style={{ whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: 1.7, color: '#3f3f46' }}>
+                  {summaries.join('\n')}
+                </div>
+              ) : (
+                <div style={{ fontSize: 13, color: '#8c8c8c' }}>
+                  {skipped ? '该分支没有产生改动。' : 'AI 未返回逐文件说明。'}
+                </div>
+              )}
+            </Card>
+          );
+        })}
+      </div>
+    </Modal>
   );
 }
 

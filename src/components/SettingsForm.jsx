@@ -20,6 +20,8 @@ const SettingsForm = ({ settings, onSave, onThemeColorChange, onSettingsChange }
   const [themeColor, setThemeColor] = useState(settings.themeColor || '#4F46E5');
   // AI 附加要求不在 Form 字段里，随底部「保存设置」一起提交
   const [aiConflictPrompt, setAiConflictPrompt] = useState(settings.aiConflictPrompt || '');
+  // 多分支冲突并行处理时的并发数（默认 2，避免同时拉起过多 AI 实例触发限流）
+  const [aiConflictConcurrency, setAiConflictConcurrency] = useState(settings.aiConflictConcurrency || 2);
 
   const handleTestToken = async () => {
     const values = form.getFieldsValue();
@@ -77,6 +79,7 @@ const SettingsForm = ({ settings, onSave, onThemeColorChange, onSettingsChange }
       ...values,
       themeColor,
       aiConflictPrompt,
+      aiConflictConcurrency: Math.max(1, Math.min(Number(aiConflictConcurrency) || 2, 4)),
     };
     onSave(newSettings);
   };
@@ -264,6 +267,8 @@ const SettingsForm = ({ settings, onSave, onThemeColorChange, onSettingsChange }
             <AgentSettingsPanel
               aiPrompt={aiConflictPrompt}
               onAiPromptChange={setAiConflictPrompt}
+              concurrency={aiConflictConcurrency}
+              onConcurrencyChange={setAiConflictConcurrency}
             />
           ),
         }

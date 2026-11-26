@@ -2,6 +2,7 @@ import { message, Modal } from 'antd';
 import { applyBaselineReplacementAndSquash } from '../utils/baselineReplacement';
 import { isMultiLanguageConflict } from '../utils/mergeUtils';
 import { showSkipAbortDialog, sortCommitsByListOrderDesc } from '../utils/workspaceHelpers';
+import { createScopedGitApi } from '../utils/scopedGit';
 
 /**
  * 执行 cherry-pick 循环（逐 commit cherry-pick + 冲突处理 + 基线替换）
@@ -32,7 +33,22 @@ import { showSkipAbortDialog, sortCommitsByListOrderDesc } from '../utils/worksp
  * @param {{id: string, label: string}} [params.aiTool] - agent 策略下使用的 AI 工具
  * @param {Object} [params.aiUi] - agent 策略下的界面回调 { setAiResolve, setIsResolving }
  * @param {string} [params.aiPrompt] - 用户自定义的冲突解决提示词模板
- * @returns {Promise<{aborted: boolean, branchHasError: boolean}>}
+ * @param {boolean} [params.deferOnConflict] - 遇到冲突时立即中止当前提交的 cherry-pick 并跳过本分支，
+ *        返回 deferredConflict 交由调用方在分支循环结束后统一处理（多分支遴选使用；
+ *        已成功 cherry-pick 的提交保留在分支上，并通过 processedHashes 告知调用方以避免重跑）。
+ *        与 conflictStrategy='agent' 组合时表示「AI 批量处理」：AI 成功则继续，
+ *        AI 失败则中止该分支并在 deferredConflict.aiFailed 中标出，不弹手动窗口打断整批处理
+ * @param {string} [params.cwd] - 在临时工作区（worktree）中执行时的目录；为空表示主仓库
+ * @param {string[]} [params.skipHashes] - 需要跳过的提交（冲突分支二次处理时传入第一轮已处理的提交，
+ *        避免重复应用已存在的补丁——重跑旧提交可能因上下文已变而误报冲突）
+ * @param {boolean} [params.headless] - 并行模式：不弹任何交互窗口（弹窗会互相阻塞并打断整批），
+ *        「无新提交」静默跳过，其它错误记为分支失败交由调用方汇总
+ * @param {Function} [params.onAiResult] - 每次 AI 处理冲突结束后的回调
+ *        ({ branch, sha, success, error, summary, fileNotes, cost, toolLabel }) => void，
+ *        调用方可按分支聚合，用于批量处理结束后分组展示与撤回
+ * @returns {Promise<{aborted: boolean, branchHasError: boolean,
+ *          deferredConflict?: {sha: string, conflictedFiles: string[],
+ *                              processedHashes: string[], aiFailed?: boolean}}>}
  */
 export async function runCherryPickLoop(params) {
   const {
@@ -59,20 +75,47 @@ export async function runCherryPickLoop(params) {
     aiTool = null,
     aiUi = null,
     aiPrompt = '',
+    deferOnConflict = false,
+    skipHashes = null,
+    onAiResult = null,
+    headless = false,
+    cwd = null,
   } = params;
+
+  // 并行遴选时所有 git 操作都落在该分支的临时工作区；串行模式返回全局 API
+  const gitApi = createScopedGitApi(cwd);
 
   const opTimestamp = new Date().toISOString();
 
   // Helper: 提交遴选成功后，若该提交 author 邮箱不合规则重写为替换邮箱（保留原作者名）
   const amendAuthorIfNeeded = async (sha) => {
     if (!invalidAuthorMap?.has(sha) || !replacementEmail) return;
-    const amendResult = await window.electronAPI.git.amendAuthor(invalidAuthorMap.get(sha), replacementEmail);
+    const amendResult = await gitApi.amendAuthor(invalidAuthorMap.get(sha), replacementEmail);
     if (amendResult.success) {
       console.log(`[${opTimestamp}] [${logPrefix}] commit ${sha.substring(0, 8)} author 邮箱已替换为 <${replacementEmail}>`);
     } else {
       console.error(`[${opTimestamp}] [${logPrefix}] commit ${sha.substring(0, 8)} author 邮箱重写失败: ${amendResult.error}`);
       message.warning(`Commit ${sha.substring(0, 8)} 作者邮箱重写失败: ${amendResult.error}`);
     }
+  };
+
+  // 是否出现过「解决冲突后与目标分支内容一致」的空提交，用于给用户更准确的结论措辞
+  let hadEmptyCommit = false;
+
+  /**
+   * Helper: cherry-pick 收尾（author 合规处理）。
+   *
+   * 冲突解决后内容与目标分支完全一致时，git 判定这次 cherry-pick 是空的并拒绝 continue，
+   * 主进程会自动 skip 并返回 empty 标记。这种情况没有产生新提交，
+   * 此时若照常 amend 会把新邮箱写到「上一个提交」上，必须跳过。
+   */
+  const finalizePickedCommit = async (sha, continueResult) => {
+    if (continueResult?.empty) {
+      hadEmptyCommit = true;
+      console.log(`[${opTimestamp}] [${logPrefix}] commit ${sha.substring(0, 8)} 解决冲突后与目标分支内容一致（空提交），该提交无需应用`);
+      return;
+    }
+    await amendAuthorIfNeeded(sha);
   };
 
   // Helper: 构建错误结果对象
@@ -100,15 +143,22 @@ export async function runCherryPickLoop(params) {
   /**
    * Agent 策略：直接调本机 AI 工具解决当前冲突。
    * 返回 true 表示已处理完成（调用方负责 continue），false 表示需要降级到手动处理。
+   * 每次处理结束都会通过 onAiResult 回报结果，供调用方按分支聚合展示与撤回。
    */
   const tryAgentResolveConflict = async (sha) => {
     if (!aiTool || !aiUi?.setAiResolve) return false;
 
-    console.log(`[${new Date().toISOString()}] [${logPrefix}] 使用 ${aiTool.label} 自动解决冲突: ${targetBranch} / ${sha.substring(0, 8)}`);
+    // 批量模式（多个冲突分支连续 AI 处理）：弹窗只打开一次并保持，内容按分支切换，
+    // 由调用方在整批处理结束后统一关闭，避免每个分支开关一次弹窗
+    const isBatchAi = aiUi.batchMode === true;
+    // 并行模式：多个分支同时处理，各自更新自己的进度，不能整体覆盖 aiResolve
+    const isParallel = aiUi.parallel === true;
+
+    console.log(`[${new Date().toISOString()}] [${logPrefix}] 使用 ${aiTool.label} 自动解决冲突: ${targetBranch} / ${sha.substring(0, 8)}${cwd ? ` (worktree=${cwd})` : ''}`);
     aiUi.setIsResolving?.(true);
-    aiUi.setAiResolve({
-      visible: true,
-      toolLabel: aiTool.label,
+
+    const startPatch = {
+      status: 'running',
       activities: [],
       finished: false,
       error: '',
@@ -116,7 +166,19 @@ export async function runCherryPickLoop(params) {
       fileNotes: [],
       cost: null,
       canRevert: false,
-    });
+    };
+
+    if (isParallel) {
+      aiUi.updateBranch?.(targetBranch, startPatch);
+    } else {
+      aiUi.setAiResolve({
+        visible: true,
+        toolLabel: aiTool.label,
+        branch: targetBranch,
+        batchMode: isBatchAi,
+        ...startPatch,
+      });
+    }
 
     try {
       const result = await window.electronAPI.ai.resolveConflicts({
@@ -125,35 +187,84 @@ export async function runCherryPickLoop(params) {
         source: 'cherry-pick',
         // 用户补充的额外要求（空则只用内置规则）
         userPrompt: aiPrompt || '',
+        // 临时工作区目录：并行时每个分支在各自的 worktree 里解决冲突
+        cwd: aiUi.cwd || null,
+        // 以分支名作为任务标识，进度事件按它分发到对应分支
+        taskId: targetBranch,
       });
 
-      aiUi.setAiResolve(prev => ({
-        ...prev,
+      const donePatch = {
+        status: result?.success ? 'done' : 'failed',
         finished: true,
         error: result?.success ? '' : (result?.error || 'AI 处理冲突失败'),
         summary: result?.summary || '',
         fileNotes: result?.fileNotes || [],
         cost: typeof result?.cost === 'number' ? result.cost : null,
-        canRevert: Boolean(result?.success),
-      }));
+        // 批量/并行处理时不做行内撤回（流程会立刻 continue），撤回统一在结果弹窗中进行
+        canRevert: Boolean(result?.success) && aiUi.allowInlineRevert !== false,
+      };
+
+      if (isParallel) {
+        aiUi.updateBranch?.(targetBranch, donePatch);
+      } else {
+        aiUi.setAiResolve(prev => ({ ...prev, ...donePatch }));
+      }
+
+      // 回报本次处理结果（无论成功失败），供批量处理结束后按分支展示
+      onAiResult?.({
+        branch: targetBranch,
+        sha,
+        success: Boolean(result?.success),
+        error: result?.success ? '' : (result?.error || 'AI 处理冲突失败'),
+        summary: result?.summary || '',
+        fileNotes: result?.fileNotes || [],
+        cost: typeof result?.cost === 'number' ? result.cost : null,
+        toolLabel: aiTool.label,
+      });
 
       if (result?.success) {
-        // 让用户看到 AI 的结论一小会儿再继续，避免一闪而过
-        await new Promise(resolve => setTimeout(resolve, 1200));
-        aiUi.setAiResolve(prev => ({ ...prev, visible: false }));
+        if (!isBatchAi && !isParallel) {
+          // 让用户看到 AI 的结论一小会儿再继续，避免一闪而过
+          await new Promise(resolve => setTimeout(resolve, 1200));
+          aiUi.setAiResolve(prev => ({ ...prev, visible: false }));
+        }
         return true;
       }
 
-      message.warning(`AI 未能解决冲突，转为手动处理：${result?.error || '未知原因'}`);
-      aiUi.setAiResolve(prev => ({ ...prev, visible: false }));
+      message.warning(isBatchAi
+        ? `AI 未能解决 ${targetBranch} 的冲突，稍后可在处理结果中重新遴选：${result?.error || '未知原因'}`
+        : `AI 未能解决冲突，转为手动处理：${result?.error || '未知原因'}`);
+      if (!isBatchAi && !isParallel) {
+        aiUi.setAiResolve(prev => ({ ...prev, visible: false }));
+      }
       return false;
     } catch (error) {
       console.error(`[${logPrefix}] 调用 AI 失败:`, error);
-      message.warning(`调用 AI 失败，转为手动处理：${error.message}`);
-      aiUi.setAiResolve(prev => ({ ...prev, visible: false, finished: true, error: error.message }));
+      onAiResult?.({
+        branch: targetBranch,
+        sha,
+        success: false,
+        error: error.message,
+        summary: '',
+        fileNotes: [],
+        cost: null,
+        toolLabel: aiTool.label,
+      });
+      message.warning(isBatchAi
+        ? `调用 AI 失败，${targetBranch} 将在处理结果中重新遴选：${error.message}`
+        : `调用 AI 失败，转为手动处理：${error.message}`);
+
+      if (isParallel) {
+        aiUi.updateBranch?.(targetBranch, { status: 'failed', finished: true, error: error.message });
+      } else if (isBatchAi) {
+        aiUi.setAiResolve(prev => ({ ...prev, finished: true, error: error.message }));
+      } else {
+        aiUi.setAiResolve(prev => ({ ...prev, visible: false, finished: true, error: error.message }));
+      }
       return false;
     } finally {
-      aiUi.setIsResolving?.(false);
+      // 并行时由调用方在整批结束后统一复位，避免一个分支结束就提前解除 loading
+      if (!isParallel) aiUi.setIsResolving?.(false);
     }
   };
 
@@ -172,17 +283,32 @@ export async function runCherryPickLoop(params) {
   console.log(`[${opTimestamp}] [${logPrefix}] 开始逐 commit cherry-pick: ${orderedCommits.length} 个提交`);
 
   let branchHasError = false;
+  // 并行模式下记录首个错误原因，供调用方汇总展示
+  let headlessError = '';
+  // 本次已处理完成的提交（成功 / 已存在跳过 / 自动合并后继续成功）。
+  // 冲突被延后处理时回传给调用方，二次处理时用 skipHashes 跳过它们：
+  // 重复 cherry-pick 已应用过的旧提交，补丁上下文可能已变，会误报冲突而非被识别为 empty。
+  const processedHashes = [];
+  const skipSet = new Set(skipHashes || []);
 
   for (const sha of orderedCommits) {
     if (branchHasError) break;
 
-    const singleResult = await window.electronAPI.git.cherryPickSingle(sha);
+    if (skipSet.has(sha)) {
+      console.log(`[${opTimestamp}] [${logPrefix}] commit ${sha.substring(0, 8)} 此前已处理，跳过`);
+      processedHashes.push(sha);
+      continue;
+    }
+
+    const singleResult = await gitApi.cherryPickSingle(sha);
 
     if (singleResult.status === 'success') {
       console.log(`[${opTimestamp}] [${logPrefix}] commit ${sha.substring(0, 8)} cherry-pick 成功`);
       await amendAuthorIfNeeded(sha);
+      processedHashes.push(sha);
     } else if (singleResult.status === 'skipped') {
       console.log(`[${opTimestamp}] [${logPrefix}] commit ${sha.substring(0, 8)} 已存在，跳过`);
+      processedHashes.push(sha);
     } else if (singleResult.status === 'conflict') {
       console.log(`[${opTimestamp}] [${logPrefix}] commit ${sha.substring(0, 8)} 发生冲突`);
       const conflictedFiles = singleResult.conflictedFiles || [];
@@ -190,14 +316,24 @@ export async function runCherryPickLoop(params) {
       // 多语言文件自动合并检测
       if (isMultiLanguageConflict(conflictedFiles)) {
         console.log(`[${opTimestamp}] [${logPrefix}] 检测到纯多语言文件冲突，尝试自动合并`);
-        const autoResult = await handleAutoMergeLanguageFiles(targetBranch, sha, conflictedFiles);
+        const autoResult = await handleAutoMergeLanguageFiles(targetBranch, sha, conflictedFiles, cwd);
         if (autoResult === 'auto-success') {
-          const continueResult = await window.electronAPI.git.cherryPickContinue();
+          const continueResult = await gitApi.cherryPickContinue();
           if (continueResult.success) {
-            await amendAuthorIfNeeded(sha);
+            await finalizePickedCommit(sha, continueResult);
+            processedHashes.push(sha);
             continue; // 跳过手动冲突处理，继续下一个 commit
           }
           // 自动合并后 continue 失败
+          if (deferOnConflict) {
+            await gitApi.cherryPickAbort();
+            console.log(`[${opTimestamp}] [${logPrefix}] ${targetBranch} 自动合并后继续 cherry-pick 失败，先跳过，待分支循环结束后统一处理`);
+            return {
+              aborted: false,
+              branchHasError: false,
+              deferredConflict: { sha, conflictedFiles, processedHashes: [...processedHashes] },
+            };
+          }
           const choice = await showSkipAbortDialog(
             '自动合并后继续 cherry-pick 失败',
             <div>
@@ -215,22 +351,58 @@ export async function runCherryPickLoop(params) {
           continue;
         }
         // autoResult === 'fallback' → 继续走手动冲突处理
-        message.warning('多语言自动合并失败，切换到手动处理模式');
+        if (!deferOnConflict) {
+          message.warning('多语言自动合并失败，切换到手动处理模式');
+        }
       }
 
-      // Agent 策略：用户已在遴选前选择「AI 自动处理」，这里直接拉起 AI，不再弹框打断
+      // Agent 策略：用户已选定「AI 自动处理」。
+      // 与 deferOnConflict 组合（AI 批量处理所有冲突分支）时，AI 失败会中止该分支并交由
+      // 调用方在整批处理结束后统一展示，不弹手动窗口打断后续分支。
       if (conflictStrategy === 'agent' && aiTool) {
         const resolved = await tryAgentResolveConflict(sha);
         if (resolved) {
-          const continueResult = await window.electronAPI.git.cherryPickContinue();
+          const continueResult = await gitApi.cherryPickContinue();
           if (continueResult.success) {
-            await amendAuthorIfNeeded(sha);
+            await finalizePickedCommit(sha, continueResult);
+            processedHashes.push(sha);
             continue; // 该提交已处理完，继续下一个
+          }
+          if (deferOnConflict) {
+            await gitApi.cherryPickAbort();
+            console.log(`[${opTimestamp}] [${logPrefix}] ${targetBranch} AI 处理后继续 cherry-pick 失败，中止该分支待统一处理`);
+            return {
+              aborted: false,
+              branchHasError: false,
+              deferredConflict: { sha, conflictedFiles, processedHashes: [...processedHashes], aiFailed: true },
+            };
           }
           // AI 改完了但 continue 失败（例如仍有未 add 的冲突文件），降级到手动确认
           message.warning(`AI 处理冲突后继续 cherry-pick 失败：${continueResult.error}，转为手动处理`);
+        } else if (deferOnConflict) {
+          // AI 未能解决：中止该分支，等整批处理结束后统一展示与重试
+          await gitApi.cherryPickAbort();
+          console.log(`[${opTimestamp}] [${logPrefix}] ${targetBranch} AI 未能解决冲突，中止该分支待统一处理`);
+          return {
+            aborted: false,
+            branchHasError: false,
+            deferredConflict: { sha, conflictedFiles, processedHashes: [...processedHashes], aiFailed: true },
+          };
         }
-        // AI 失败/继续失败 → 落到下面的手动流程，用户可以接手
+        // AI 失败/继续失败且非批量模式 → 落到下面的手动流程，用户可以接手
+      }
+
+      // 多分支遴选（未启用 AI 或 AI 未接管）：先收集冲突分支并跳过，等所有分支跑完再统一处理。
+      // 只 abort 当前提交的 cherry-pick，此前已成功提交保留在分支上；
+      // 二次处理时通过 processedHashes 跳过这些提交，不重复应用。
+      if (deferOnConflict) {
+        await gitApi.cherryPickAbort();
+        console.log(`[${opTimestamp}] [${logPrefix}] ${targetBranch} 遴选冲突（commit ${sha.substring(0, 8)}），先跳过，待分支循环结束后统一处理`);
+        return {
+          aborted: false,
+          branchHasError: false,
+          deferredConflict: { sha, conflictedFiles, processedHashes: [...processedHashes] },
+        };
       }
 
       // 显示冲突解决 modal，等待用户操作
@@ -250,7 +422,7 @@ export async function runCherryPickLoop(params) {
 
       if (userAction === 'confirm') {
         // 用户确认已解决冲突 → 继续 cherry-pick
-        const continueResult = await window.electronAPI.git.cherryPickContinue();
+        const continueResult = await gitApi.cherryPickContinue();
         if (!continueResult.success) {
           const choice = await showSkipAbortDialog(
             '继续 cherry-pick 失败',
@@ -267,11 +439,11 @@ export async function runCherryPickLoop(params) {
             results.push(buildErrorResult(continueResult.error));
           }
         } else {
-          await amendAuthorIfNeeded(sha);
+          await finalizePickedCommit(sha, continueResult);
         }
       } else {
         // 用户取消 → abort → 询问跳过/终止
-        await window.electronAPI.git.cherryPickAbort();
+        await gitApi.cherryPickAbort();
         const choice = await showSkipAbortDialog(
           '已放弃冲突解决',
           <div>
@@ -290,6 +462,14 @@ export async function runCherryPickLoop(params) {
     } else if (singleResult.status === 'error') {
       // 其他错误
       console.error(`[${opTimestamp}] [${logPrefix}] commit ${sha.substring(0, 8)} 出错: ${singleResult.error}`);
+
+      // 并行模式（headless）：多个分支同时在跑，弹窗会互相阻塞且会打断整批，
+      // 这里直接记为分支失败并交由调用方汇总展示
+      if (headless) {
+        branchHasError = true;
+        headlessError = singleResult.error;
+        break;
+      }
 
       const choice = await showSkipAbortDialog(
         `Commit ${sha.substring(0, 8)} cherry-pick 失败`,
@@ -312,7 +492,7 @@ export async function runCherryPickLoop(params) {
   // ========== Cherry-pick 循环结束后：检查新提交 + 基线替换 ==========
   if (!branchHasError) {
     // 通过 git 实际检查遴选后是否有新的提交
-    const newCommitCheck = await window.electronAPI.git.checkHasNewCommits(targetBranch);
+    const newCommitCheck = await gitApi.checkHasNewCommits(targetBranch);
     if (newCommitCheck.hasNewCommits) {
       // 跨版本基线替换 + squash（跳过条件均不阻断主流程）
       await applyBaselineReplacementAndSquash({
@@ -320,6 +500,7 @@ export async function runCherryPickLoop(params) {
         targetBranch,
         currentV: sourceVersion,
         targetV: targetVersion,
+        cwd,
         setProgress: (status) => setProgress(prev => ({ ...prev, status }))
       });
       // 回调通知调用方：分支成功
@@ -331,10 +512,24 @@ export async function runCherryPickLoop(params) {
       if (onNoNewCommitsCleanup) {
         await onNoNewCommitsCleanup();
       }
+
+      // 并行模式：该分支本来就不需要合并，静默跳过即可；
+      // 此处若弹窗，多个分支会同时弹出并互相等待
+      if (headless) {
+        return {
+          aborted: false,
+          branchHasError: false,
+          noNewCommits: true,
+          emptyAfterResolve: hadEmptyCommit,
+        };
+      }
+
       const shouldSkip = await new Promise((resolve) => {
         Modal.confirm({
           title: `分支 ${targetBranch} 无需要合并的内容`,
-          content: '所选提交在该分支中已全部存在，无需要合并的内容。是否跳过此分支继续操作？',
+          content: hadEmptyCommit
+            ? '该提交的冲突解决后，内容与目标分支完全一致（改动已被目标分支的现有写法覆盖），没有产生新的提交。是否跳过此分支继续操作？'
+            : '所选提交在该分支中已全部存在，无需要合并的内容。是否跳过此分支继续操作？',
           okText: '跳过',
           cancelText: '终止操作',
           onOk: () => resolve(true),
@@ -356,5 +551,5 @@ export async function runCherryPickLoop(params) {
     }
   }
 
-  return { aborted: false, branchHasError };
+  return { aborted: false, branchHasError, headlessError };
 }

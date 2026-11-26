@@ -292,12 +292,12 @@ export const getTargetBranches = (mergeType, settings, customBranchInputs) => {
 };
 
 /**
- * 遴选前预检发现目标分支存在冲突时，询问用户冲突处理方式。
+ * 遴选时遇到冲突的分支已收集并跳过，分支循环结束后询问用户如何统一处理这些分支。
  * @param {Object} params
- * @param {string[]} params.conflictBranches - 预检判定有冲突的分支
- * @param {string[]} params.cleanBranches - 预检判定无冲突的分支
+ * @param {string[]} params.conflictBranches - 遴选时存在冲突、被跳过的分支
+ * @param {string[]} params.cleanBranches - 遴选完成、已推送的分支
  * @param {Array<{id: string, label: string}>} params.aiTools - 本机可用的 AI 工具
- * @returns {Promise<{strategy: 'agent'|'manual', tool: Object|null}|null>} null 表示用户取消操作
+ * @returns {Promise<{strategy: 'agent'|'manual', tool: Object|null}|null>} null 表示用户取消（跳过这些冲突分支）
  */
 export const promptConflictStrategy = ({ conflictBranches, cleanBranches, aiTools = [] }) => {
   return new Promise((resolve) => {
@@ -306,18 +306,18 @@ export const promptConflictStrategy = ({ conflictBranches, cleanBranches, aiTool
     const selectedTool = () => aiTools.find((tool) => tool.id === selectedToolId) || null;
 
     const { destroy } = Modal.confirm({
-      title: '预检：以下目标分支存在冲突',
+      title: '以下目标分支遴选时存在冲突',
       width: 600,
       styles: { body: { padding: '20px 24px' } },
       content: (
         <div>
           <div style={{ marginBottom: 12 }}>
             <Tag color="red">有冲突 {conflictBranches.length} 个</Tag>
-            <Tag color="green">无冲突 {cleanBranches.length} 个</Tag>
+            <Tag color="green">已成功 {cleanBranches.length} 个</Tag>
           </div>
           {conflictBranches.length > 0 && (
             <div style={{ marginBottom: 10 }}>
-              <div style={{ fontSize: 13, color: '#cf1322', marginBottom: 4 }}>遴选时会冲突：</div>
+              <div style={{ fontSize: 13, color: '#cf1322', marginBottom: 4 }}>已跳过、待统一处理的冲突分支：</div>
               <div style={{ maxHeight: 120, overflow: 'auto' }}>
                 {conflictBranches.map((branch) => (
                   <div key={branch} style={{ fontFamily: 'Monaco, Consolas, monospace', fontSize: 12 }}>
@@ -329,7 +329,7 @@ export const promptConflictStrategy = ({ conflictBranches, cleanBranches, aiTool
           )}
           {cleanBranches.length > 0 && (
             <div style={{ marginBottom: 10 }}>
-              <div style={{ fontSize: 13, color: '#389e0d', marginBottom: 4 }}>可正常合入：</div>
+              <div style={{ fontSize: 13, color: '#389e0d', marginBottom: 4 }}>已遴选完成并推送：</div>
               <div style={{ maxHeight: 100, overflow: 'auto' }}>
                 {cleanBranches.map((branch) => (
                   <div key={branch} style={{ fontFamily: 'Monaco, Consolas, monospace', fontSize: 12 }}>
@@ -367,7 +367,7 @@ export const promptConflictStrategy = ({ conflictBranches, cleanBranches, aiTool
       footer: (
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
           <Button onClick={() => { destroy(); resolve(null); }}>
-            取消操作
+            跳过冲突分支
           </Button>
           <Button onClick={() => { destroy(); resolve({ strategy: 'manual', tool: null }); }}>
             手动处理

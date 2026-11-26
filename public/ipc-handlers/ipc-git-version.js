@@ -43,7 +43,10 @@ function resolveTagPattern(targetBranch) {
   return TAG_PATTERN_FALLBACK;
 }
 
-module.exports = function registerGitVersionHandlers(ipcMain, { getGit, getProjectPath }) {
+module.exports = function registerGitVersionHandlers(ipcMain, { getGit, getProjectPath, getGitAt }) {
+  // cwd 为空时走主仓库；临时工作区（并行遴选）传入该工作区的独立实例与根目录
+  const gitAt = (cwd) => (cwd && getGitAt ? getGitAt(cwd) : getGit());
+  const dirAt = (cwd) => cwd || getProjectPath();
   ipcMain.handle('git-detect-version', async (event, targetBranch, commitMessage, remote = 'origin') => {
     const timestamp = formatTimestamp();
     const tagPattern = resolveTagPattern(targetBranch);
@@ -126,14 +129,14 @@ module.exports = function registerGitVersionHandlers(ipcMain, { getGit, getProje
   });
 
   // 获取冲突文件的 ours/theirs 干净版本（用于多语言自动合并）
-  ipcMain.handle('git-get-conflict-file-versions', async (event, filePaths) => {
+  ipcMain.handle('git-get-conflict-file-versions', async (event, filePaths, cwd) => {
     const timestamp = formatTimestamp();
-    console.debug(`[${timestamp}] [git-get-conflict-file-versions] 获取冲突文件版本: ${filePaths.length} 个文件`);
+    console.debug(`[${timestamp}] [git-get-conflict-file-versions] 获取冲突文件版本: ${filePaths.length} 个文件${cwd ? ` (cwd=${cwd})` : ''}`);
 
     if (!getGit() || !getProjectPath()) throw new Error('未打开项目');
 
     try {
-      const git = getGit();
+      const git = gitAt(cwd);
       const files = [];
       for (const filePath of filePaths) {
         let ours = '';
@@ -159,16 +162,17 @@ module.exports = function registerGitVersionHandlers(ipcMain, { getGit, getProje
   });
 
   // 写入文件内容并 git add
-  ipcMain.handle('git-write-file-and-stage', async (event, files) => {
+  ipcMain.handle('git-write-file-and-stage', async (event, files, cwd) => {
     const timestamp = formatTimestamp();
-    console.debug(`[${timestamp}] [git-write-file-and-stage] 写入并暂存 ${files.length} 个文件`);
+    console.debug(`[${timestamp}] [git-write-file-and-stage] 写入并暂存 ${files.length} 个文件${cwd ? ` (cwd=${cwd})` : ''}`);
 
     if (!getGit() || !getProjectPath()) throw new Error('未打开项目');
 
     try {
-      const git = getGit();
+      const git = gitAt(cwd);
+      const baseDir = dirAt(cwd);
       for (const { path: filePath, content } of files) {
-        const absPath = path.join(getProjectPath(), filePath);
+        const absPath = path.join(baseDir, filePath);
         fs.writeFileSync(absPath, content, 'utf-8');
         await git.raw(['add', filePath]);
         console.debug(`[${timestamp}] [git-write-file-and-stage] 已处理: ${filePath}`);
@@ -182,9 +186,9 @@ module.exports = function registerGitVersionHandlers(ipcMain, { getGit, getProje
 
   // 读取工作区 pom.xml 的 parent.version（判断当前代码基线版本）
   // 返回 { success, version?, error? }；error: 'no-pom' | 'no-parent-version' | 其他
-  ipcMain.handle('git-read-pom-parent-version', async () => {
+  ipcMain.handle('git-read-pom-parent-version', async (event, cwd) => {
     if (!getProjectPath()) throw new Error('未打开项目');
-    const pomPath = path.join(getProjectPath(), 'pom.xml');
+    const pomPath = path.join(dirAt(cwd), 'pom.xml');
     if (!fs.existsSync(pomPath)) {
       return { success: false, error: 'no-pom' };
     }
@@ -206,11 +210,11 @@ module.exports = function registerGitVersionHandlers(ipcMain, { getGit, getProje
   });
 
   // 列出 sinceSha..HEAD 之间改动且后缀为 .java 的文件（本次遴选涉及的 java 文件）
-  ipcMain.handle('git-list-changed-java-files', async (event, sinceSha) => {
+  ipcMain.handle('git-list-changed-java-files', async (event, sinceSha, cwd) => {
     if (!getGit()) throw new Error('未打开项目');
     if (!sinceSha) throw new Error('基点 sha 不能为空');
     try {
-      const out = await getGit().raw(['diff', '--name-only', sinceSha, 'HEAD']);
+      const out = await gitAt(cwd).raw(['diff', '--name-only', sinceSha, 'HEAD']);
       const files = out.trim().split('\n').filter(f => f && f.endsWith('.java'));
       return { success: true, files };
     } catch (error) {
@@ -223,7 +227,7 @@ module.exports = function registerGitVersionHandlers(ipcMain, { getGit, getProje
   // params: { files: string[], direction: 'forward' | 'reverse' }
   // forward  = V5→V5.5（javax.→jakarta., com.alibaba.fastjson.→com.alibaba.fastjson2.）
   // reverse  = V5.5→V5（反向）
-  ipcMain.handle('git-apply-version-replacement', async (event, params) => {
+  ipcMain.handle('git-apply-version-replacement', async (event, params, cwd) => {
     const timestamp = formatTimestamp();
     const { files, direction } = params || {};
     if (!getGit() || !getProjectPath()) throw new Error('未打开项目');
@@ -256,9 +260,10 @@ module.exports = function registerGitVersionHandlers(ipcMain, { getGit, getProje
     const changedFiles = [];
     let totalReplacements = 0;
     try {
-      const git = getGit();
+      const git = gitAt(cwd);
+      const baseDir = dirAt(cwd);
       for (const filePath of files) {
-        const absPath = path.join(getProjectPath(), filePath);
+        const absPath = path.join(baseDir, filePath);
         if (!fs.existsSync(absPath)) continue;
         let content;
         try {
@@ -302,14 +307,14 @@ module.exports = function registerGitVersionHandlers(ipcMain, { getGit, getProje
   // Squash into Parent：把当前工作区改动作为 fixup 提交，autosquash 合并进最后一个遴选 commit
   // params: { beforePickSha } —— 遴选前 HEAD（forceSync/createBranch 后的 sha），作为 rebase 基点
   // 失败时尝试 rebase --abort / --skip 回退，不抛异常，返回 { success:false, aborted:true }
-  ipcMain.handle('git-squash-into-parent', async (event, params) => {
+  ipcMain.handle('git-squash-into-parent', async (event, params, cwd) => {
     const timestamp = formatTimestamp();
     const { beforePickSha } = params || {};
     if (!getGit() || !getProjectPath()) throw new Error('未打开项目');
     if (!beforePickSha) return { success: false, error: 'beforePickSha 不能为空' };
 
-    const git = getGit();
-    const projectPath = getProjectPath();
+    const git = gitAt(cwd);
+    const projectPath = dirAt(cwd);
 
     const runExec = (cmd) => new Promise((resolve, reject) => {
       exec(cmd, { cwd: projectPath }, (err, stdout, stderr) => {

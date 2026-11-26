@@ -15,6 +15,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 const { formatTimestamp } = require('./utils');
 
 /** DSH 配置根目录（默认 ~/.dsh，可被 DSH_HOME 覆盖） */
@@ -159,7 +160,8 @@ function ensureDshProviderPatch() {
         .filter((entry) => /^-\s*id:\s*(llm-pi-ai|agent-default-model)\b/m.test(entry));
       if (entries.length < 2) continue;
 
-      const patchFile = path.join(os.tmpdir(), `dsh-merge-conflict-patch-${process.pid}.yml`);
+      // 文件名加随机后缀：多分支并行时每个任务都要有独立的 patch 文件
+      const patchFile = path.join(os.tmpdir(), `dsh-merge-conflict-patch-${process.pid}-${crypto.randomUUID().slice(0, 8)}.yml`);
       fs.writeFileSync(patchFile, `${entries.join('\n')}\n`, 'utf8');
       return patchFile;
     }
@@ -172,8 +174,12 @@ function ensureDshProviderPatch() {
 /** AI 工具默认超时：冲突文件较多时 CLI 可能跑很久，留足时间但避免无限挂起 */
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 
-/** 当前正在执行的任务（同一时间只允许一个，避免多个 CLI 同时改同一个工作区） */
-let activeTask = null;
+/**
+ * 当前正在执行的任务表：key 为任务 id（并行分支时用分支名），
+ * value 为 { tool, cancelled, cancel() }。多分支并行遴选时允许多个任务同时存在，
+ * 每个任务在各自独立的临时工作区（worktree）里运行，互不干扰。
+ */
+const activeTasks = new Map();
 
 /**
  * AI 工具定义：列出可执行文件候选名与固定命令行参数。
@@ -607,13 +613,17 @@ function prepareInvocation(def, cwd) {
  * @param {string} params.cwd - 仓库根目录
  * @param {(payload: object) => void} params.onProgress - 进度回调
  * @param {string} [params.userPrompt] - 用户附加要求（为空则只用内置规则）
+ * @param {string} [params.taskId] - 任务标识（并行分支时用分支名，用于取消与进度区分）
  * @returns {Promise<{success: boolean, summary?: string, error?: string, cancelled?: boolean}>}
  */
-function runAiResolve({ tool, conflictFiles, branch, source, cwd, onProgress, userPrompt }, timeoutMs = DEFAULT_TIMEOUT_MS) {
+function runAiResolve({ tool, conflictFiles, branch, source, cwd, onProgress, userPrompt, taskId }, timeoutMs = DEFAULT_TIMEOUT_MS) {
   const def = TOOL_DEFS.find((item) => item.id === tool);
   if (!def) {
     return Promise.resolve({ success: false, error: `不支持的 AI 工具: ${tool}` });
   }
+
+  // 没有传 taskId 时生成一个，保证 activeTasks 里始终有记录（兼容旧调用）
+  const taskKey = taskId || `task-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
 
   const { context, env, command } = prepareInvocation(def, cwd);
   const args = def.buildArgs(context);
@@ -643,7 +653,7 @@ function runAiResolve({ tool, conflictFiles, branch, source, cwd, onProgress, us
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      activeTask = null;
+      activeTasks.delete(taskKey);
       cleanupPatchFile(context.patchFile);
       resolve(result);
     };
@@ -654,14 +664,14 @@ function runAiResolve({ tool, conflictFiles, branch, source, cwd, onProgress, us
       finish({ success: false, error: `执行超时（超过 ${Math.round(timeoutMs / 60000)} 分钟），已终止`, stdout, stderr });
     }, timeoutMs);
 
-    activeTask = {
+    activeTasks.set(taskKey, {
       tool,
       cancelled: false,
       cancel() {
         cancelled = true;
         try { child.kill(); } catch { /* ignore */ }
       },
-    };
+    });
 
     // 把冲突文件与任务描述通过 stdin 交给 CLI（含换行，不需要额外转义）
     try {
@@ -1082,7 +1092,10 @@ function splitSummaryByFile(summary, conflictFiles) {
   });
 }
 
-module.exports = function registerAiConflictHandlers(ipcMain, { getGit, getProjectPath, getWindow }) {
+module.exports = function registerAiConflictHandlers(ipcMain, { getGit, getProjectPath, getGitAt, resolveWorktreeCwd, getWindow }) {
+  // 并行遴选时 cwd 是某个临时工作区；串行/手动模式仍为主仓库
+  const cwdOf = (cwd) => (resolveWorktreeCwd ? resolveWorktreeCwd(cwd) : (cwd || getProjectPath()));
+  const gitAt = (cwd) => (cwd && getGitAt ? getGitAt(cwd) : getGit());
   // 返回内置规则文本，供设置页展示（用户可据此写自己的补充要求）
   ipcMain.handle('ai-get-prompt-template', async () => {
     return {
@@ -1112,7 +1125,7 @@ module.exports = function registerAiConflictHandlers(ipcMain, { getGit, getProje
     if (!def) {
       return { success: false, error: `不支持的 AI 工具: ${toolId}` };
     }
-    if (activeTask) {
+    if (activeTasks.size > 0) {
       return { success: false, error: '有 AI 任务正在执行，请稍后再测试' };
     }
     // 优先在已打开的项目里探测；没有打开项目时退回系统临时目录
@@ -1123,7 +1136,8 @@ module.exports = function registerAiConflictHandlers(ipcMain, { getGit, getProje
     return { success: true, result };
   });
 
-  // 让 AI 解决当前工作区的冲突；完成后自动把冲突文件标记为已解决（git add）
+  // 让 AI 解决指定工作区（主仓库或临时 worktree）的冲突；
+  // 完成后自动把冲突文件标记为已解决（git add）。多分支并行时每个任务在各自的 worktree 里运行。
   ipcMain.handle('ai-resolve-conflicts', async (event, payload = {}) => {
     const timestamp = formatTimestamp();
     const { tool } = payload;
@@ -1131,14 +1145,17 @@ module.exports = function registerAiConflictHandlers(ipcMain, { getGit, getProje
     if (!getGit() || !getProjectPath()) {
       return { success: false, error: '未打开项目' };
     }
-    if (activeTask) {
-      return { success: false, error: '已有一个 AI 解决冲突任务在运行，请等待完成或先取消' };
-    }
+
+    // cwd 是已登记的临时工作区；串行/手动模式不传，回退主仓库
+    const cwd = cwdOf(payload.cwd);
+    const git = gitAt(cwd);
+    // 并行分支用分支名作为任务标识，进度事件与取消都按它区分
+    const taskId = payload.taskId || `ai-${payload.branch || 'conflict'}-${Date.now()}`;
 
     // 冲突文件以 git 实际状态为准，不信任渲染进程传入的列表
     let conflictFiles = [];
     try {
-      const output = await getGit().raw(['diff', '--name-only', '--diff-filter=U']);
+      const output = await git.raw(['diff', '--name-only', '--diff-filter=U']);
       conflictFiles = String(output).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     } catch (error) {
       return { success: false, error: `读取冲突文件失败: ${error.message}` };
@@ -1155,16 +1172,16 @@ module.exports = function registerAiConflictHandlers(ipcMain, { getGit, getProje
       progressCount += 1;
       // 前 3 条与每 10 条记录一次，确认推送是否实时（相对开始时间）
       if (progressCount <= 3 || progressCount % 10 === 0) {
-        console.debug(`[${timestamp}] [ai-resolve-conflicts] 推送 #${progressCount} ${data.kind} @+${Date.now() - startedAt}ms`);
+        console.debug(`[${timestamp}] [ai-resolve-conflicts] 推送 #${progressCount} ${data.kind} (${taskId}) @+${Date.now() - startedAt}ms`);
       }
       try {
         const target = event?.sender;
         if (target && !target.isDestroyed()) {
-          target.send('ai-resolve-progress', data);
+          target.send('ai-resolve-progress', { ...data, taskId });
         } else {
           const win = getWindow?.();
           if (win && !win.isDestroyed()) {
-            win.webContents.send('ai-resolve-progress', data);
+            win.webContents.send('ai-resolve-progress', { ...data, taskId });
           } else {
             console.warn(`[${timestamp}] [ai-resolve-conflicts] 无可用的渲染进程，丢弃活动: ${data.kind}`);
           }
@@ -1174,36 +1191,37 @@ module.exports = function registerAiConflictHandlers(ipcMain, { getGit, getProje
       }
     };
 
-    console.debug(`[${timestamp}] [ai-resolve-conflicts] 工具=${tool}, 冲突文件 ${conflictFiles.length} 个`);
+    console.debug(`[${timestamp}] [ai-resolve-conflicts] 工具=${tool}, 冲突文件 ${conflictFiles.length} 个, taskId=${taskId}, cwd=${cwd}`);
 
     const result = await runAiResolve({
       tool,
       conflictFiles,
       branch: payload.branch || '',
       source: payload.source || 'cherry-pick',
-      cwd: getProjectPath(),
+      cwd,
+      taskId,
       onProgress: (data) => send(data),
       userPrompt: payload.userPrompt,
     });
 
-    console.debug(`[${timestamp}] [ai-resolve-conflicts] 已推送 ${progressCount} 条活动事件`);
+    console.debug(`[${timestamp}] [ai-resolve-conflicts] 已推送 ${progressCount} 条活动事件 (${taskId})`);
 
     if (!result.success) {
       console.error(`[${timestamp}] [ai-resolve-conflicts] 失败: ${result.error}`);
-      return { success: false, error: result.error, cancelled: result.cancelled, summary: result.summary };
+      return { success: false, error: result.error, cancelled: result.cancelled, summary: result.summary, taskId };
     }
 
     // AI 只负责写文件；标记为已解决由本工具完成（用户已确认要自动 add）
     let staged = 0;
     const stageErrors = [];
     for (const file of conflictFiles) {
-      const before = await getGit().raw(['diff', '--name-only', '--diff-filter=U']).catch(() => '');
+      const before = await git.raw(['diff', '--name-only', '--diff-filter=U']).catch(() => '');
       if (!String(before).split(/\r?\n/).map((s) => s.trim()).includes(file)) {
         staged += 1; // 已不在冲突列表中（AI 可能已处理）
         continue;
       }
       try {
-        await getGit().raw(['add', '--', file]);
+        await git.raw(['add', '--', file]);
         staged += 1;
       } catch (error) {
         stageErrors.push(`${file}: ${error.message}`);
@@ -1213,13 +1231,13 @@ module.exports = function registerAiConflictHandlers(ipcMain, { getGit, getProje
     // 复核：是否仍有冲突标记残留
     let remaining = [];
     try {
-      const output = await getGit().raw(['diff', '--name-only', '--diff-filter=U']);
+      const output = await git.raw(['diff', '--name-only', '--diff-filter=U']);
       remaining = String(output).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     } catch {
       // 忽略：后续界面会按实际状态刷新
     }
 
-    console.debug(`[${timestamp}] [ai-resolve-conflicts] 完成，已标记 ${staged}/${conflictFiles.length}，剩余冲突 ${remaining.length}`);
+    console.debug(`[${timestamp}] [ai-resolve-conflicts] 完成，已标记 ${staged}/${conflictFiles.length}，剩余冲突 ${remaining.length} (${taskId})`);
 
     // 按文件拆分总结，界面据此逐个文件折叠展示
     const fileNotes = splitSummaryByFile(result.summary, conflictFiles);
@@ -1229,6 +1247,7 @@ module.exports = function registerAiConflictHandlers(ipcMain, { getGit, getProje
       summary: result.summary,
       fileNotes,
       conflictFiles,
+      taskId,
       cost: result.cost,
       durationMs: result.durationMs,
       staged,
@@ -1238,17 +1257,30 @@ module.exports = function registerAiConflictHandlers(ipcMain, { getGit, getProje
     };
   });
 
-  // 取消正在执行的 AI 任务
-  ipcMain.handle('ai-cancel-resolve', async () => {
+  // 取消正在执行的 AI 任务：传 taskId 取消单个，不传则取消全部（兼容旧界面）
+  ipcMain.handle('ai-cancel-resolve', async (event, taskId) => {
     const timestamp = formatTimestamp();
-    if (!activeTask) return { success: false, error: '当前没有正在执行的任务' };
-    console.debug(`[${timestamp}] [ai-cancel-resolve] 取消 ${activeTask.tool} 任务`);
-    activeTask.cancel();
-    return { success: true };
+    if (activeTasks.size === 0) return { success: false, error: '当前没有正在执行的任务' };
+
+    let cancelled = 0;
+    if (taskId) {
+      const task = activeTasks.get(taskId);
+      if (task) {
+        task.cancel();
+        cancelled = 1;
+      }
+    } else {
+      for (const task of activeTasks.values()) {
+        task.cancel();
+        cancelled += 1;
+      }
+    }
+    console.debug(`[${timestamp}] [ai-cancel-resolve] 取消 ${cancelled} 个任务${taskId ? ` (${taskId})` : ''}`);
+    return { success: cancelled > 0, cancelled };
   });
 
   // 撤销 AI 对冲突文件的改动（恢复到冲突初始状态）
-  ipcMain.handle('ai-revert-conflicts', async (event, files = []) => {
+  ipcMain.handle('ai-revert-conflicts', async (event, files = [], cwd) => {
     const timestamp = formatTimestamp();
     if (!getGit() || !getProjectPath()) {
       return { success: false, error: '未打开项目' };
@@ -1259,7 +1291,7 @@ module.exports = function registerAiConflictHandlers(ipcMain, { getGit, getProje
     }
     try {
       // --merge 让 git 重新生成冲突标记，回到可再次处理的状态
-      await getGit().raw(['checkout', '--merge', '--', ...list]);
+      await gitAt(cwdOf(cwd)).raw(['checkout', '--merge', '--', ...list]);
       console.debug(`[${timestamp}] [ai-revert-conflicts] 已撤销 ${list.length} 个文件`);
       return { success: true };
     } catch (error) {

@@ -83,7 +83,7 @@ export function useDetectOperations({
       }
       stashed = stashResult.stashed;
 
-      // 检测逻辑与遴选前的预检共用同一实现，避免两处行为漂移
+      // 「检测冲突」按钮的探测实现（遴选流程直接遴选，不再预检）
       const results = await detectBranchConflicts({
         branches: effectiveBranches,
         commitsToCherryPick,

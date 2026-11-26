@@ -180,7 +180,10 @@ async function resolvePushTarget(git, branch) {
   };
 }
 
-module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath }) {
+module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath, getGitAt }) {
+  // cwd 为空时走主仓库实例；传入临时工作区路径时走该工作区的独立实例。
+  // 只对并行遴选需要的 handler 开放 cwd，其余仍固定操作主仓库。
+  const gitAt = (cwd) => (cwd && getGitAt ? getGitAt(cwd) : getGit());
   ipcMain.handle('git-get-branches', async () => {
     const timestamp = formatTimestamp();
     console.debug(`[${timestamp}] [git-get-branches] 开始获取分支列表`);
@@ -844,10 +847,10 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath 
   // 列出处于未解决（unmerged）状态的文件。
   // 有结果说明仓库正处于合并/cherry-pick/rebase 冲突中，此时 git stash 无法执行
   // （git 会报 "needs merge" / "could not write index"），需要提示用户先处理冲突。
-  ipcMain.handle('git-get-unmerged-files', async () => {
+  ipcMain.handle('git-get-unmerged-files', async (event, cwd) => {
     if (!getGit()) throw new Error('未打开项目');
     try {
-      const output = await getGit().raw(['diff', '--name-only', '--diff-filter=U']);
+      const output = await gitAt(cwd).raw(['diff', '--name-only', '--diff-filter=U']);
       const files = output.trim().split('\n').map((s) => s.trim()).filter(Boolean);
       console.debug(`[git-get-unmerged-files] 未解决冲突文件数: ${files.length}`);
       return { success: true, files };
@@ -858,14 +861,14 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath 
   });
 
   // 检查当前分支相对于目标远程分支是否有新的提交
-  ipcMain.handle('git-check-has-new-commits', async (event, targetBranch) => {
+  ipcMain.handle('git-check-has-new-commits', async (event, targetBranch, cwd) => {
     const timestamp = formatTimestamp();
-    console.debug(`[${timestamp}] [git-check-has-new-commits] 检查是否有新提交: ${targetBranch}`);
+    console.debug(`[${timestamp}] [git-check-has-new-commits] 检查是否有新提交: ${targetBranch}${cwd ? ` (cwd=${cwd})` : ''}`);
 
     if (!getGit()) throw new Error('未打开项目');
 
     try {
-      const result = await getGit().raw(['rev-list', '--count', `origin/${targetBranch}..HEAD`]);
+      const result = await gitAt(cwd).raw(['rev-list', '--count', `origin/${targetBranch}..HEAD`]);
       const count = parseInt(result.trim(), 10) || 0;
       console.debug(`[${timestamp}] [git-check-has-new-commits] 新提交数量: ${count}`);
       return { hasNewCommits: count > 0, count };
@@ -954,13 +957,13 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath 
     }
   });
 
-  ipcMain.handle('git-cherry-pick-single', async (event, sha) => {
+  ipcMain.handle('git-cherry-pick-single', async (event, sha, cwd) => {
     const timestamp = formatTimestamp();
-    console.debug(`[${timestamp}] [git-cherry-pick-single] 开始 cherry-pick 单个提交: ${sha}`);
+    console.debug(`[${timestamp}] [git-cherry-pick-single] 开始 cherry-pick 单个提交: ${sha}${cwd ? ` (cwd=${cwd})` : ''}`);
 
     if (!getGit()) throw new Error('未打开项目');
 
-    const git = getGit();
+    const git = gitAt(cwd);
 
     // 清理可能的 cherry-pick 残留状态
     try {
@@ -1004,41 +1007,93 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath 
     }
   });
 
-  ipcMain.handle('git-cherry-pick-continue', async () => {
+  ipcMain.handle('git-cherry-pick-continue', async (event, cwd) => {
     const timestamp = formatTimestamp();
-    console.debug(`[${timestamp}] [git-cherry-pick-continue] 继续 cherry-pick`);
+    console.debug(`[${timestamp}] [git-cherry-pick-continue] 继续 cherry-pick${cwd ? ` (cwd=${cwd})` : ''}`);
 
     const { exec } = require('child_process');
 
     if (!getGit() || !getProjectPath()) throw new Error('未打开项目');
 
+    // 临时工作区里执行时，add/continue 都必须落在该工作区
+    const workDir = cwd || getProjectPath();
+
     try {
-      await getGit().raw(['add', '-A']);
+      await gitAt(cwd).raw(['add', '-A']);
       await new Promise((resolve, reject) => {
-        exec('git -c core.editor=true cherry-pick --continue', { cwd: getProjectPath() }, (err) => {
+        exec('git -c core.editor=true cherry-pick --continue', { cwd: workDir }, (err) => {
           if (err) reject(err); else resolve();
         });
       });
       console.debug(`[${timestamp}] [git-cherry-pick-continue] 成功`);
       return { success: true };
     } catch (error) {
-      console.error(`[${timestamp}] [git-cherry-pick-continue] 失败: ${error.message}`);
-      return { success: false, error: error.message };
+      const msg = error.message || '';
+
+      // 冲突解决后与目标分支内容完全一致 → git 认为这次 cherry-pick 是空的，
+      // 报 "The previous cherry-pick is now empty, possibly due to conflict resolution"。
+      // 遴选场景下这等价于「该提交在目标分支上没有需要应用的内容」，
+      // 必须按跳过处理：否则会误判为分支失败，且残留的 cherry-pick 状态会阻塞后续操作。
+      if (/previous cherry-pick is now empty/i.test(msg)
+        || /empty, possibly due to conflict resolution/i.test(msg)) {
+        try {
+          await gitAt(cwd).raw(['cherry-pick', '--skip']);
+          console.debug(`[${timestamp}] [git-cherry-pick-continue] 冲突解决后内容与目标分支一致（空提交），已跳过`);
+          return {
+            success: true,
+            empty: true,
+            message: '冲突解决后内容与目标分支一致，该提交无需应用',
+          };
+        } catch (skipError) {
+          console.error(`[${timestamp}] [git-cherry-pick-continue] 跳过空提交失败: ${skipError.message}`);
+          return { success: false, error: `跳过空提交失败: ${skipError.message}` };
+        }
+      }
+
+      console.error(`[${timestamp}] [git-cherry-pick-continue] 失败: ${msg}`);
+      return { success: false, error: msg };
     }
   });
 
-  ipcMain.handle('git-cherry-pick-abort', async () => {
+  ipcMain.handle('git-cherry-pick-abort', async (event, cwd) => {
     const timestamp = formatTimestamp();
-    console.debug(`[${timestamp}] [git-cherry-pick-abort] 中止 cherry-pick`);
+    console.debug(`[${timestamp}] [git-cherry-pick-abort] 中止 cherry-pick${cwd ? ` (cwd=${cwd})` : ''}`);
 
     if (!getGit()) throw new Error('未打开项目');
 
     try {
-      await getGit().raw(['cherry-pick', '--abort']);
+      await gitAt(cwd).raw(['cherry-pick', '--abort']);
       return { success: true };
     } catch (error) {
       console.error(`[${timestamp}] [git-cherry-pick-abort] 失败: ${error.message}`);
       return { success: true };
+    }
+  });
+
+  // 将当前分支强制回退到指定提交（用于回滚遴选时被跳过分支上的部分 cherry-pick 提交）
+  ipcMain.handle('git-reset-hard', async (event, sha, cwd) => {
+    const timestamp = formatTimestamp();
+    console.debug(`[${timestamp}] [git-reset-hard] 回退到提交: ${sha}${cwd ? ` (cwd=${cwd})` : ''}`);
+
+    if (!getGit()) throw new Error('未打开项目');
+    if (!sha) return { success: false, error: 'sha 不能为空' };
+
+    const git = gitAt(cwd);
+
+    // 先清掉可能残留的 cherry-pick 状态，否则 reset 可能被拒绝
+    try {
+      await git.raw(['cherry-pick', '--abort']);
+    } catch {
+      // 无进行中的 cherry-pick，忽略
+    }
+
+    try {
+      await git.raw(['reset', '--hard', sha]);
+      console.debug(`[${timestamp}] [git-reset-hard] 成功回退到 ${sha}`);
+      return { success: true };
+    } catch (error) {
+      console.error(`[${timestamp}] [git-reset-hard] 失败: ${error.message}`);
+      return { success: false, error: error.message };
     }
   });
 
@@ -1082,14 +1137,14 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath 
     }
   });
 
-  ipcMain.handle('git-amend-author', async (event, authorName, authorEmail) => {
+  ipcMain.handle('git-amend-author', async (event, authorName, authorEmail, cwd) => {
     const timestamp = formatTimestamp();
-    console.debug(`[${timestamp}] [git-amend-author] 修改 HEAD author 为: ${authorName} <${authorEmail}>`);
+    console.debug(`[${timestamp}] [git-amend-author] 修改 HEAD author 为: ${authorName} <${authorEmail}>${cwd ? ` (cwd=${cwd})` : ''}`);
 
     if (!getGit()) throw new Error('未打开项目');
 
     try {
-      await getGit().raw([
+      await gitAt(cwd).raw([
         'commit', '--amend', '--no-edit',
         `--author=${authorName} <${authorEmail}>`
       ]);
@@ -1101,9 +1156,33 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath 
     }
   });
 
-  ipcMain.handle('git-get-head-sha', async () => {
+  ipcMain.handle('git-get-head-sha', async (event, cwd) => {
     if (!getGit()) throw new Error('未打开项目');
-    const sha = (await getGit().raw(['rev-parse', 'HEAD'])).trim();
+    const sha = (await gitAt(cwd).raw(['rev-parse', 'HEAD'])).trim();
     return { sha };
+  });
+
+  /**
+   * 取两个提交之间的统一 diff（供 AI 冲突处理结果复核时展示实际改动）。
+   * 只返回文本，解析交给渲染进程；超大 diff 直接截断，避免把几 MB 文本塞进 IPC。
+   */
+  ipcMain.handle('git-get-diff', async (event, params = {}, cwd) => {
+    const timestamp = formatTimestamp();
+    const { fromSha, toSha = 'HEAD', maxBytes = 400 * 1024 } = params;
+    if (!getGit()) throw new Error('未打开项目');
+    if (!fromSha) return { success: false, error: '缺少起始提交' };
+
+    try {
+      const diff = await gitAt(cwd).raw([
+        'diff', '--no-color', '--no-ext-diff', '-U3', fromSha, toSha,
+      ]);
+      const truncated = diff.length > maxBytes;
+      const text = truncated ? diff.slice(0, maxBytes) : diff;
+      console.debug(`[${timestamp}] [git-get-diff] ${fromSha.substring(0, 8)}..${String(toSha).substring(0, 8)} → ${diff.length} 字符${truncated ? '（已截断）' : ''}`);
+      return { success: true, diff: text, truncated, size: diff.length };
+    } catch (error) {
+      console.error(`[${timestamp}] [git-get-diff] 失败: ${error.message}`);
+      return { success: false, error: error.message, diff: '' };
+    }
   });
 };

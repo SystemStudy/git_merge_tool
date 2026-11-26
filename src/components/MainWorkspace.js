@@ -27,6 +27,7 @@ import {
   MergeResultModal,
   ConflictResolveModal,
   AiResolveProgressModal,
+  AiBranchResultModal,
   CherryPickProgressModal,
   CherryPickResultModal,
   ConflictProgressModal,
@@ -124,6 +125,11 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
   const [aiTools, setAiTools] = useState([]);
   const [aiResolving, setAiResolving] = useState(false);
   const [aiResolve, setAiResolve] = useState({ visible: false, toolLabel: '', output: '', finished: false, error: '', summary: '', cost: null });
+  // 多分支 AI 批量处理结果：按分支分组展示方案，用户可标记撤回后续做处理
+  const [aiBranchResult, setAiBranchResult] = useState({ visible: false, records: [] });
+  const aiBranchResultRef = useRef(null);
+  // 并行处理时用户点了「取消全部」：worker 看到标记后不再启动新的分支任务
+  const aiCancelRef = useRef(false);
 
   // 优化：使用 ref 存储 selectedCommits 的 Set 以提高查找性能
   const selectedCommitsRef = useRef(new Set());
@@ -248,11 +254,27 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
   useEffect(() => {
     const handleProgress = (payload) => {
       if (!payload || payload.type !== 'activity') return;
-      setAiResolve(prev => ({
-        ...prev,
-        // 只保留最近 200 条，避免长时间任务把内存撑大
-        activities: [...(prev.activities || []), { kind: payload.kind, text: payload.text }].slice(-200)
-      }));
+      setAiResolve(prev => {
+        // 并行模式（多个分支同时处理）：进度事件带 taskId（分支名），分发到对应分支
+        if (prev?.mode === 'parallel' && payload.taskId) {
+          return {
+            ...prev,
+            branches: (prev.branches || []).map(item => (
+              item.branch === payload.taskId
+                ? {
+                    ...item,
+                    activities: [...(item.activities || []), { kind: payload.kind, text: payload.text }].slice(-200),
+                  }
+                : item
+            )),
+          };
+        }
+        return {
+          ...prev,
+          // 只保留最近 200 条，避免长时间任务把内存撑大
+          activities: [...(prev.activities || []), { kind: payload.kind, text: payload.text }].slice(-200)
+        };
+      });
     };
     // on 返回取消订阅函数，只移除本组件自己的监听
     const unsubscribe = window.electronAPI?.on('ai-resolve-progress', handleProgress);
@@ -331,6 +353,8 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
 
   // 取消正在执行的 AI 任务（关闭进度弹窗，冲突弹窗保持原状）
   const handleAiResolveCancel = async () => {
+    // 通知并行 worker 停止领取剩余分支
+    aiCancelRef.current = true;
     try {
       await window.electronAPI.ai.cancelResolve();
     } catch (e) {
@@ -365,13 +389,13 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
     }
   };
 
-  // 多语言文件自动合并处理
-  const handleAutoMergeLanguageFiles = useCallback(async (targetBranch, sha, conflictedFiles) => {
+  // 多语言文件自动合并处理（cwd 为临时工作区目录，并行遴选时传入）
+  const handleAutoMergeLanguageFiles = useCallback(async (targetBranch, sha, conflictedFiles, cwd) => {
     message.info('检测到多语言文件冲突，正在执行自动合并操作');
     setConflictAutoMerging(true);
 
     try {
-      const versionsResult = await window.electronAPI.git.getConflictFileVersions(conflictedFiles);
+      const versionsResult = await window.electronAPI.git.getConflictFileVersions(conflictedFiles, cwd);
       if (!versionsResult.success) {
         message.warning('无法获取冲突文件版本: ' + versionsResult.error);
         return 'fallback';
@@ -397,7 +421,7 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
         writeList.push({ path: file.path, content: result.mergedContent });
       }
 
-      const writeResult = await window.electronAPI.git.writeFileAndStage(writeList);
+      const writeResult = await window.electronAPI.git.writeFileAndStage(writeList, cwd);
       if (!writeResult.success) {
         message.warning('写入合并文件失败: ' + writeResult.error);
         return 'fallback';
@@ -728,11 +752,16 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
     commitList: filteredCommits,
     settings,
     setSettings,
-    // 冲突预检选中「AI 自动处理」后，遴选循环需要这些回调来驱动 AI 进度弹窗
+    // 冲突分支统一处理时选中「AI 自动处理」后，遴选循环需要这些回调来驱动 AI 进度弹窗
     aiTools,
     setAiTools,
     setAiResolve,
     setAiResolving,
+    // AI 批量处理完所有冲突分支后，按分支展示处理结果并允许撤回
+    setAiBranchResult,
+    aiBranchResultRef,
+    // 用户点了「取消全部」后，并行 worker 不再启动新的分支
+    aiCancelRef,
   });
 
   // 跨仓库功能占位：逻辑待补
@@ -957,6 +986,13 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
         onClose={() => setAiResolve(prev => ({ ...prev, visible: false }))}
         onRevert={handleAiRevert}
         reverting={aiReverting}
+      />
+      <AiBranchResultModal
+        aiBranchResult={aiBranchResult}
+        onConfirm={(revertedBranches) => {
+          setAiBranchResult(prev => ({ ...prev, visible: false }));
+          aiBranchResultRef.current?.({ reverted: revertedBranches });
+        }}
       />
       <CherryPickProgressModal cherryPickProgress={cherryPickProgress} />
       <CherryPickResultModal cherryPickResultModal={cherryPickResultModal} setCherryPickResultModal={setCherryPickResultModal} projectName={project?.info?.name} />
