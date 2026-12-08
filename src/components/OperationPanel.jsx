@@ -18,6 +18,8 @@ import {
   CloseOutlined,
 } from '@ant-design/icons';
 import { MERGE_TYPES } from './CommitList';
+import { searchBranches } from '../utils/branchSearch';
+import HighlightedText from './HighlightedText';
 import {
   getTargetBranches,
   getActionButtons,
@@ -81,10 +83,12 @@ const OperationPanel = ({
                     className="custom-branch-autocomplete"
                     placeholder="输入分支名搜索..."
                     value={value}
-                    options={branches
-                      .filter(b => b.toLowerCase().includes((value || '').toLowerCase()))
+                    options={searchBranches(branches, value)
                       .slice(0, 20)
-                      .map(b => ({ value: b, label: b }))
+                      .map(({ branch, ranges }) => ({
+                        value: branch,
+                        label: <HighlightedText text={branch} ranges={ranges} />,
+                      }))
                     }
                     onChange={(val) => {
                       const newInputs = [...customBranchInputs];

@@ -95,7 +95,7 @@ function readModuleNameFromPackageJson(projectPath) {
   }
 }
 
-module.exports = function registerVersionJsonHandlers(ipcMain, { getGit, getProjectPath }) {
+module.exports = function registerVersionJsonHandlers(ipcMain, { getGit, getProjectPath, getGitAt, resolveWorktreeCwd }) {
   // 读取常用模块列表
   ipcMain.handle('version-json:get-common-modules', async () => {
     return readCommonModules();
@@ -131,10 +131,11 @@ module.exports = function registerVersionJsonHandlers(ipcMain, { getGit, getProj
    * deploy.xml / package.json / 调用方传入的 moduleName）。
    *
    * params: { issue, date, relationModules: string[], desc, moduleName? }
+   * cwd: 可选的临时工作区目录（多分支并行处理冲突时传入）；为空表示主仓库
    * 返回: { success, created?, moduleName?, error?, needModuleName? }
    *   needModuleName=true 表示新建时无法自动获取模块名，需调用方向用户询问后重试
    */
-  ipcMain.handle('version-json:append-relation', async (event, params) => {
+  ipcMain.handle('version-json:append-relation', async (event, params, cwd) => {
     const timestamp = formatTimestamp();
     const { issue, date, relationModules, desc, moduleName } = params || {};
 
@@ -144,8 +145,10 @@ module.exports = function registerVersionJsonHandlers(ipcMain, { getGit, getProj
       return { success: false, error: '模块名不能为空' };
     }
 
-    const git = getGit();
-    const projectPath = getProjectPath();
+    // 并行处理时 cwd 是已登记的临时工作区，git 实例与文件路径都必须落在该工作区；
+    // 未登记路径由 getGitAt / resolveWorktreeCwd 统一回退主仓库
+    const git = (cwd && getGitAt) ? getGitAt(cwd) : getGit();
+    const projectPath = (cwd && resolveWorktreeCwd) ? resolveWorktreeCwd(cwd) : getProjectPath();
     const versionPath = path.join(projectPath, 'version.json');
     const entry = {
       issue,

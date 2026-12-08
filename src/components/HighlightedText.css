@@ -1,0 +1,16 @@
+/* 模糊搜索命中字符高亮（分支名 / 项目名 / 项目路径共用） */
+.fuzzy-match {
+  background: #fff1b8;
+  color: inherit;
+  padding: 0 1px;
+  border-radius: 2px;
+  font-weight: 600;
+}
+
+/* 深色背景（如项目卡片标题）上保持可读 */
+.project-card-name .fuzzy-match,
+.picker-project-card-name .fuzzy-match,
+.branch-item-name .fuzzy-match {
+  background: #ffe58f;
+  color: #262626;
+}

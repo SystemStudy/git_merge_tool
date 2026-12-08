@@ -790,6 +790,14 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
     loadCurrentBranch,
     loadBranches,
     setSettings,
+    // 冲突分支统一处理（与遴选推送一致）：先收集全部冲突分支，再手动/AI 并行处理
+    aiTools,
+    setAiTools,
+    setAiResolve,
+    setAiResolving,
+    setAiBranchResult,
+    aiBranchResultRef,
+    aiCancelRef,
   });
 
   // 普通创建合并分支：不再弹窗填写 version.json

@@ -20,6 +20,9 @@ import {
   SearchOutlined
 } from '@ant-design/icons';
 import SettingsForm from './SettingsForm';
+import HighlightedText from './HighlightedText';
+import { searchProjects, toVisibleRanges } from '../utils/branchSearch';
+import { getParentPath, getParentPathOffset } from '../utils/pathHelpers';
 import './WelcomePage.css';
 
 const { Title, Text } = Typography;
@@ -99,21 +102,8 @@ const WelcomePage = ({ onProjectSelect, loading, onThemeColorChange }) => {
     return date.toLocaleDateString('zh-CN') + ' ' + date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
   };
 
-  const getParentPath = (fullPath) => {
-    if (!fullPath) return '';
-    const parts = fullPath.replace(/\\/g, '/').replace(/\/$/, '').split('/');
-    if (parts.length <= 1) return fullPath;
-    return parts[parts.length - 2];
-  };
-
-  const filteredProjects = recentProjects.filter((project) => {
-    if (!searchText.trim()) return true;
-    const keyword = searchText.trim().toLowerCase();
-    return (
-      project.name?.toLowerCase().includes(keyword) ||
-      project.path?.toLowerCase().includes(keyword)
-    );
-  });
+  // 模糊搜索：项目名 + 完整路径，名称命中优先（输入 gmt 可匹配 git_merge_tool）
+  const filteredProjects = searchProjects(recentProjects, searchText);
 
   return (
     <div className="welcome-page">
@@ -145,41 +135,49 @@ const WelcomePage = ({ onProjectSelect, loading, onThemeColorChange }) => {
           <Spin spinning={projectsLoading}>
             {filteredProjects.length > 0 ? (
               <div className="recent-projects-grid">
-                {filteredProjects.map((project) => (
-                  <div
-                    key={project.path}
-                    className="project-card"
-                    onClick={() => handleOpenProject(project.path)}
-                  >
-                    <div className="project-card-header">
-                      <span className="project-card-name">{project.name}</span>
-                      <Tag color="blue">Git</Tag>
-                    </div>
-                    <Text type="secondary" className="project-card-path">
-                      {getParentPath(project.path)}
-                    </Text>
-                    <div className="project-card-footer">
-                      <Text type="secondary" className="project-card-time">
-                        {formatDate(project.lastOpened)}
+                {filteredProjects.map(({ project, nameRanges, pathRanges }) => {
+                  // 路径命中区间按完整路径计算，这里平移到卡片上实际展示的父目录名
+                  const parentPath = getParentPath(project.path);
+                  const parentStart = getParentPathOffset(project.path, parentPath);
+                  const visiblePathRanges = toVisibleRanges(pathRanges, parentStart, parentPath.length);
+                  return (
+                    <div
+                      key={project.path}
+                      className="project-card"
+                      onClick={() => handleOpenProject(project.path)}
+                    >
+                      <div className="project-card-header">
+                        <span className="project-card-name">
+                          <HighlightedText text={project.name} ranges={nameRanges} />
+                        </span>
+                        <Tag color="blue">Git</Tag>
+                      </div>
+                      <Text type="secondary" className="project-card-path">
+                        <HighlightedText text={parentPath} ranges={visiblePathRanges} />
                       </Text>
-                      <Popconfirm
-                        title="删除记录"
-                        description="确定要从记录中移除此项目吗？"
-                        onConfirm={(e) => handleRemoveProject(project.path, e)}
-                        okText="确定"
-                        cancelText="取消"
-                      >
-                        <Button
-                          type="text"
-                          danger
-                          size="small"
-                          icon={<DeleteOutlined />}
-                          onClick={(e) => e.stopPropagation()}
-                        />
-                      </Popconfirm>
+                      <div className="project-card-footer">
+                        <Text type="secondary" className="project-card-time">
+                          {formatDate(project.lastOpened)}
+                        </Text>
+                        <Popconfirm
+                          title="删除记录"
+                          description="确定要从记录中移除此项目吗？"
+                          onConfirm={(e) => handleRemoveProject(project.path, e)}
+                          okText="确定"
+                          cancelText="取消"
+                        >
+                          <Button
+                            type="text"
+                            danger
+                            size="small"
+                            icon={<DeleteOutlined />}
+                            onClick={(e) => e.stopPropagation()}
+                          />
+                        </Popconfirm>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             ) : (
               <Empty

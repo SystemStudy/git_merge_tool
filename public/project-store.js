@@ -15,9 +15,6 @@ const projectStore = new Store({
   name: 'git-merge-assistant-projects'
 });
 
-// 最近项目保留条数上限（与拆分前的行为保持一致）
-const MAX_RECENT_PROJECTS = 10;
-
 /** projects 配置文件是否已存在于磁盘 */
 function hasProjectsFile() {
   try {
@@ -39,7 +36,13 @@ function setRecentProjects(projects) {
   projectStore.set('recentProjects', Array.isArray(projects) ? projects : []);
 }
 
-/** 把项目加入最近列表（已存在则移到最前） */
+/**
+ * 把项目加入最近列表（已存在则移到最前）。
+ *
+ * 不再限制保留条数：早期版本只保留最近 10 个，打开第 11 个项目时
+ * 最早打开的项目会被挤掉（表现为列表"窗口滑动"）。现在全部保留，
+ * 由欢迎页的搜索框和整体滚动来承载任意数量的项目。
+ */
 function addRecentProject(projectPath, projectName) {
   const projects = getRecentProjects();
 
@@ -50,7 +53,7 @@ function addRecentProject(projectPath, projectName) {
       lastOpened: new Date().toISOString()
     },
     ...projects.filter(p => p.path !== projectPath)
-  ].slice(0, MAX_RECENT_PROJECTS);
+  ];
 
   setRecentProjects(next);
 }

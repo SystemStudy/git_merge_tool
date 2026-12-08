@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Button, Input, Select, Tag, Divider, Alert, message } from 'antd';
+import { Modal, Button, Input, Select, Tag, Divider, Alert, Checkbox, message } from 'antd';
 import { CodeOutlined, BranchesOutlined, FileTextOutlined } from '@ant-design/icons';
 
 // 生成随机分支名后缀（a-z, 0-9）
@@ -99,10 +99,29 @@ export const showPullChoiceDialog = async (branch, aheadCount, behindCount) => {
   });
 };
 
-// 远程分支冲突时的五选项对话框
+// 远程分支冲突时可选的处理策略文案（供弹窗与后续提示统一使用）
+export const MERGE_BRANCH_CONFLICT_STRATEGY_LABELS = {
+  merge: '合并到已有分支',
+  rename: '生成新分支名',
+  skip: '跳过'
+};
+
+// 可被「后续分支沿用相同策略」记录的策略（删除远程/终止属于危险或结束操作，不记录）
+const REMEMBERABLE_CONFLICT_ACTIONS = Object.keys(MERGE_BRANCH_CONFLICT_STRATEGY_LABELS);
+
+/**
+ * 远程分支冲突时的五选项对话框
+ * @param {string} branchName - 本次准备创建的合并分支名
+ * @param {{type: string, conflictingBranch: string, index?: number, total?: number}} conflictInfo
+ *        index/total 用于在多目标分支场景下提示当前进度
+ * @returns {Promise<{action: string, applyToAll: boolean}>}
+ *        action: 'merge' | 'rename' | 'skip' | 'delete-remote' | 'abort'
+ *        applyToAll: 用户勾选了「后续分支沿用相同策略」
+ */
 export const showMergeBranchConflictDialog = async (branchName, conflictInfo) => {
-  const { type, conflictingBranch } = conflictInfo;
+  const { type, conflictingBranch, index, total } = conflictInfo;
   const isExactMatch = type === 'exact';
+  const showBatchHint = typeof index === 'number' && typeof total === 'number' && total > 1;
 
   const description = isExactMatch
     ? (<p>远程仓库已存在分支 <strong style={{ color: '#4F46E5' }}>{conflictingBranch}</strong>，请选择处理方式：</p>)
@@ -111,37 +130,62 @@ export const showMergeBranchConflictDialog = async (branchName, conflictInfo) =>
         <p>因为已有分支 <strong style={{ color: '#4F46E5' }}>{conflictingBranch}</strong> 存在（git 不允许分支路径互为前缀），请选择处理方式：</p>
       </div>);
 
+  const batchHint = showBatchHint
+    ? (<p style={{ color: '#666', fontSize: 12, marginBottom: 8 }}>
+        共 {total} 个目标分支，当前为第 {index} 个；后续分支若遇到同样的冲突会再次弹窗询问，可勾选下方选项统一处理。
+      </p>)
+    : null;
+
   return await new Promise((resolve) => {
     let actionResolved = false;
+    let applyToAll = false;
     const onAction = (action) => {
       if (actionResolved) return;
       actionResolved = true;
+      // 仅「合并到已有分支 / 生成新分支名 / 跳过」可被记住，避免后续分支被批量删除远程或终止
+      const remember = applyToAll && REMEMBERABLE_CONFLICT_ACTIONS.includes(action);
       destroy();
-      resolve(action);
+      resolve({ action, applyToAll: remember });
     };
 
     const { destroy } = Modal.confirm({
       title: '远程分支冲突',
       width: 750,
       bodyStyle: { padding: '20px 24px', minHeight: 100 },
-      content: description,
+      content: (
+        <div>
+          {batchHint}
+          {description}
+        </div>
+      ),
       footer: (
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'nowrap', marginTop: 16 }}>
-          <Button type="primary" onClick={() => onAction('merge')}>
-            合并到已有分支
-          </Button>
-          <Button onClick={() => onAction('rename')}>
-            生成新分支名
-          </Button>
-          <Button onClick={() => onAction('skip')}>
-            跳过
-          </Button>
-          <Button danger onClick={() => onAction('delete-remote')}>
-            删除远程并重建
-          </Button>
-          <Button danger onClick={() => onAction('abort')}>
-            终止
-          </Button>
+        <div style={{ marginTop: 16 }}>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'nowrap' }}>
+            <Button type="primary" onClick={() => onAction('merge')}>
+              合并到已有分支
+            </Button>
+            <Button onClick={() => onAction('rename')}>
+              生成新分支名
+            </Button>
+            <Button onClick={() => onAction('skip')}>
+              跳过
+            </Button>
+            <Button danger onClick={() => onAction('delete-remote')}>
+              删除远程并重建
+            </Button>
+            <Button danger onClick={() => onAction('abort')}>
+              终止
+            </Button>
+          </div>
+          <div style={{ marginTop: 12, textAlign: 'left' }}>
+            <Checkbox
+              defaultChecked={false}
+              onChange={(e) => { applyToAll = e.target.checked; }}
+            >
+              后续分支沿用相同策略
+              <span style={{ color: '#999' }}>（本次选择「合并到已有分支 / 生成新分支名 / 跳过」时生效，后续冲突不再逐条询问）</span>
+            </Checkbox>
+          </div>
         </div>
       ),
       closable: true,

@@ -397,7 +397,7 @@ function setupIpcHandlers() {
     setActiveProject
   });
   registerRemoteRepoHandlers(ipcMain, { getGit });
-  registerVersionJsonHandlers(ipcMain, { getGit, getProjectPath });
+  registerVersionJsonHandlers(ipcMain, { getGit, getProjectPath, getGitAt, resolveWorktreeCwd });
   registerWorktreeHandlers(ipcMain, {
     getGit,
     getProjectPath,

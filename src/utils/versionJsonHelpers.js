@@ -108,9 +108,10 @@ export const showModuleNameDialog = async (branchName) => {
  * @param {string} args.branchName 当前合并分支名
  * @param {string} args.beforePickSha 遴选前 HEAD sha（squash 基点）
  * @param {Function} [args.setProgress] 进度文案更新回调 (statusText) => void
+ * @param {string} [args.cwd] 临时工作区目录（多分支并行处理时传入；为空表示主仓库）
  * @returns {Promise<{ success: boolean, skipped?: string, error?: string }>}
  */
-export const applyVersionJsonAndSquash = async ({ versionJsonData, branchName, beforePickSha, setProgress }) => {
+export const applyVersionJsonAndSquash = async ({ versionJsonData, branchName, beforePickSha, setProgress, cwd = null }) => {
   const logTag = `[applyVersionJsonAndSquash:${branchName}]`;
   try {
     if (setProgress) setProgress(`更新 version.json: ${branchName}`);
@@ -122,7 +123,7 @@ export const applyVersionJsonAndSquash = async ({ versionJsonData, branchName, b
       desc: versionJsonData.desc
     };
 
-    let result = await window.electronAPI.versionJson.appendRelation(payload);
+    let result = await window.electronAPI.versionJson.appendRelation(payload, cwd);
 
     // version.json 不存在且无法自动获取模块名 → 询问用户后重试一次
     if (!result.success && result.needModuleName) {
@@ -132,7 +133,7 @@ export const applyVersionJsonAndSquash = async ({ versionJsonData, branchName, b
         message.warning(`${branchName}: 已跳过 version.json 写入`);
         return { success: false, skipped: 'user-skipped' };
       }
-      result = await window.electronAPI.versionJson.appendRelation({ ...payload, moduleName });
+      result = await window.electronAPI.versionJson.appendRelation({ ...payload, moduleName }, cwd);
     }
 
     if (!result.success) {
@@ -144,7 +145,7 @@ export const applyVersionJsonAndSquash = async ({ versionJsonData, branchName, b
     console.log(`${logTag} version.json 写入成功${result.created ? '（新建文件）' : ''}`);
 
     // 合并进最后一个遴选提交，不产生额外提交
-    const sq = await window.electronAPI.git.squashIntoParent({ beforePickSha });
+    const sq = await window.electronAPI.git.squashIntoParent({ beforePickSha }, cwd);
     if (!sq.success) {
       console.warn(`${logTag} squash 失败: ${sq.error}`);
       message.warning(`${branchName}: version.json 已更新，但合并进遴选提交失败（已回退）: ${sq.error}`);

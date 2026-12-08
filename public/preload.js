@@ -102,7 +102,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // version.json 维护（入库合并到非 develop 分支时追加 relations 记录）
   versionJson: {
-    appendRelation: (params) => ipcRenderer.invoke('version-json:append-relation', params),
+    // cwd 可选：多分支并行处理冲突时指向该分支的临时工作区
+    appendRelation: (params, cwd) => ipcRenderer.invoke('version-json:append-relation', params, cwd),
     getCommonModules: () => ipcRenderer.invoke('version-json:get-common-modules'),
     addCommonModules: (moduleNames) => ipcRenderer.invoke('version-json:add-common-modules', moduleNames),
     removeCommonModule: (moduleName) => ipcRenderer.invoke('version-json:remove-common-module', moduleName)

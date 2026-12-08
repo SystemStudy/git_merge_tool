@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Form, Input, Button, Alert, Tabs, message, Divider, Space } from 'antd';
 import { ExportOutlined, DownloadOutlined, ImportOutlined } from '@ant-design/icons';
 import AgentSettingsPanel from './AgentSettingsPanel';
@@ -22,6 +22,28 @@ const SettingsForm = ({ settings, onSave, onThemeColorChange, onSettingsChange }
   const [aiConflictPrompt, setAiConflictPrompt] = useState(settings.aiConflictPrompt || '');
   // 多分支冲突并行处理时的并发数（默认 2，避免同时拉起过多 AI 实例触发限流）
   const [aiConflictConcurrency, setAiConflictConcurrency] = useState(settings.aiConflictConcurrency || 2);
+  // 当前应用版本（主进程 app.getVersion()）：显示在「检查更新」按钮下方
+  const [appVersion, setAppVersion] = useState({ loading: true, version: '' });
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const info = await window.electronAPI?.update?.getInfo?.();
+        if (!cancelled) {
+          setAppVersion({ loading: false, version: info?.currentVersion || '' });
+        }
+      } catch (error) {
+        console.warn('[SettingsForm] 获取当前版本失败:', error.message || error);
+        if (!cancelled) {
+          setAppVersion({ loading: false, version: '' });
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleTestToken = async () => {
     const values = form.getFieldsValue();
@@ -216,6 +238,13 @@ const SettingsForm = ({ settings, onSave, onThemeColorChange, onSettingsChange }
                 <Button icon={<DownloadOutlined />} onClick={handleCheckUpdate}>
                   检查更新
                 </Button>
+                <div style={{ marginTop: 8, fontSize: 12, color: '#8c8c8c' }}>
+                  {appVersion.loading
+                    ? '当前版本：读取中...'
+                    : appVersion.version
+                      ? `当前版本：v${appVersion.version}`
+                      : '当前版本：未知'}
+                </div>
               </Form.Item>
             </>
           ),

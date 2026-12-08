@@ -1,15 +1,22 @@
+/* 欢迎页
+ * 项目不再限制保留条数，项目很多时整页垂直滚动：
+ * - overflow-y: auto 让内容超出窗口时可以滚动查看（而不是被裁掉）；
+ * - 背景用 fixed，滚动时渐变始终铺满窗口，不会在下方露出空白；
+ * - .welcome-content 用 margin: auto 0 在内容不足时垂直居中，
+ *   内容超出时 auto margin 归零，从顶部开始正常滚动。 */
 .welcome-page {
   height: 100%;
+  overflow-y: auto;
   display: flex;
-  align-items: center;
   justify-content: center;
   padding: 40px;
-  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%) fixed;
 }
 
 .welcome-content {
   width: 100%;
   max-width: 900px;
+  margin: auto 0;
   display: flex;
   flex-direction: column;
   align-items: center;

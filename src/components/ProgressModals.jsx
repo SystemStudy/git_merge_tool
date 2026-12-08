@@ -7,6 +7,8 @@ import {
 } from '@ant-design/icons';
 import { parseUnifiedDiff } from '../utils/diffParse';
 import { FileDiff } from './DiffView';
+import { searchBranches } from '../utils/branchSearch';
+import HighlightedText from './HighlightedText';
 
 const { Search } = Input;
 
@@ -1556,6 +1558,9 @@ export function VersionDetectResultModal({ versionDetectResultModal, setVersionD
 
 /**
  * 分支切换 Modal
+ *
+ * 搜索使用 fzf 风格子序列匹配：输入 fld 可匹配 fix/lirs/dev，
+ * 输入 fiv 也能匹配（不要求连续）；支持 ↑/↓ 选择、Enter 确认。
  */
 export function BranchSwitcherModal({
   branchSwitcherVisible, setBranchSwitcherVisible,
@@ -1564,18 +1569,88 @@ export function BranchSwitcherModal({
   setViewBranch, setSelectedCommits, setSearchText, setShowMyCommits,
   currentBranch, originalBranch
 }) {
+  const searchInputRef = React.useRef(null);
+  const listRef = React.useRef(null);
+
+  // 分支数量有限（通常几十到几百），每次输入直接重算即可（单次 < 1ms）
+  const filteredBranches = React.useMemo(
+    () => searchBranches(branches, branchSearchText),
+    [branches, branchSearchText]
+  );
+
+  // 搜索后若当前选中项不在结果里，自动选中第一个匹配项，
+  // 保证「输入 → 高亮首个结果 → Enter 切换」的连贯体验
+  React.useEffect(() => {
+    if (!branchSwitcherVisible) return;
+    if (filteredBranches.length === 0) return;
+    if (!filteredBranches.some((item) => item.branch === selectedViewBranch)) {
+      setSelectedViewBranch(filteredBranches[0].branch);
+    }
+  }, [branchSwitcherVisible, filteredBranches, selectedViewBranch, setSelectedViewBranch]);
+
+  // 弹窗打开时自动聚焦搜索框，方便直接输入
+  React.useEffect(() => {
+    if (!branchSwitcherVisible) return undefined;
+    const timer = setTimeout(() => searchInputRef.current?.focus?.(), 50);
+    return () => clearTimeout(timer);
+  }, [branchSwitcherVisible]);
+
+  // 键盘移动选中项时，保证其滚动到可视区域
+  React.useEffect(() => {
+    if (!branchSwitcherVisible) return;
+    const container = listRef.current;
+    if (!container) return;
+    const selected = container.querySelector('.branch-switcher-item-selected');
+    selected?.scrollIntoView({ block: 'nearest' });
+  }, [selectedViewBranch, branchSwitcherVisible]);
+
+  const handleConfirm = () => {
+    // 正常流程下选中项一定在结果中；兜底取第一个匹配项
+    const targetBranch = filteredBranches.some((item) => item.branch === selectedViewBranch)
+      ? selectedViewBranch
+      : filteredBranches[0]?.branch;
+
+    setBranchSearchText('');
+    setBranchSwitcherVisible(false);
+
+    if (!targetBranch) return;
+    setViewBranch(targetBranch);
+    setSelectedCommits([]);
+    setSearchText('');
+    setShowMyCommits(false);
+  };
+
+  const handleKeyDown = (event) => {
+    // 中文输入法组合态下的 Enter/方向键不参与导航
+    if (event.nativeEvent?.isComposing) return;
+
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (filteredBranches.length === 0) return;
+
+      const currentIndex = filteredBranches.findIndex((item) => item.branch === selectedViewBranch);
+      let nextIndex;
+      if (currentIndex < 0) {
+        nextIndex = event.key === 'ArrowDown' ? 0 : filteredBranches.length - 1;
+      } else {
+        const delta = event.key === 'ArrowDown' ? 1 : -1;
+        nextIndex = Math.min(Math.max(currentIndex + delta, 0), filteredBranches.length - 1);
+      }
+      setSelectedViewBranch(filteredBranches[nextIndex].branch);
+      return;
+    }
+
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      handleConfirm();
+    }
+  };
+
   return (
     <Modal
       title="切换分支 (仅切换视图，不切换当前分支)"
       open={branchSwitcherVisible}
-      onOk={() => {
-        setViewBranch(selectedViewBranch);
-        setSelectedCommits([]);
-        setSearchText('');
-        setShowMyCommits(false);
-        setBranchSearchText('');
-        setBranchSwitcherVisible(false);
-      }}
+      onOk={handleConfirm}
       onCancel={() => {
         setBranchSearchText('');
         setBranchSwitcherVisible(false);
@@ -1584,74 +1659,76 @@ export function BranchSwitcherModal({
       cancelText="取消"
       width={500}
     >
-      <Search
-        placeholder="搜索分支..."
-        value={branchSearchText}
-        onChange={(e) => {
-          setBranchSearchText(e.target.value);
-          // 如果当前选中的分支被搜索过滤掉了，清除选中状态
-        }}
-        style={{ marginBottom: 12 }}
-        prefix={<SearchOutlined />}
-      />
-      {(() => {
-        const filteredBranches = branchSearchText
-          ? branches.filter(b => b.toLowerCase().includes(branchSearchText.toLowerCase()))
-          : branches;
-
-        if (filteredBranches.length === 0) {
-          return (
-            <div style={{ textAlign: 'center', padding: '20px', color: '#999' }}>
-              {branchSearchText ? '未找到匹配的分支' : '暂无可用分支'}
-            </div>
-          );
-        }
-
-        return (
-          <div style={{ maxHeight: 360, overflow: 'auto' }}>
-            {filteredBranches.map(branch => (
-              <div
-                key={branch}
-                onClick={() => setSelectedViewBranch(branch)}
-                style={{
-                  padding: '8px 12px',
-                  cursor: 'pointer',
-                  background: selectedViewBranch === branch ? '#eef2ff' : 'transparent',
-                  border: selectedViewBranch === branch ? '1px solid #4F46E5' : '1px solid transparent',
-                  borderRadius: 4,
-                  marginBottom: 4,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between'
-                }}
-                onMouseEnter={(e) => {
-                  if (selectedViewBranch !== branch) {
-                    e.currentTarget.style.background = '#f5f5f5';
-                  }
-                }}
-                onMouseLeave={(e) => {
-                  if (selectedViewBranch !== branch) {
-                    e.currentTarget.style.background = 'transparent';
-                  }
-                }}
-              >
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  <BranchesOutlined style={{ marginRight: 8 }} />
-                  {branch}
-                </span>
-                <Space size="small" style={{ flexShrink: 0 }}>
-                  {branch === currentBranch && (
-                    <Tag color="green" style={{ margin: 0 }}>当前</Tag>
-                  )}
-                  {branch === originalBranch && branch !== currentBranch && (
-                    <Tag color="blue" style={{ margin: 0 }}>初始</Tag>
-                  )}
-                </Space>
-              </div>
-            ))}
+      <div onKeyDown={handleKeyDown}>
+        <Search
+          ref={searchInputRef}
+          placeholder="搜索分支（支持 fld 跨字符匹配）..."
+          value={branchSearchText}
+          onChange={(e) => setBranchSearchText(e.target.value)}
+          style={{ marginBottom: 12 }}
+          prefix={<SearchOutlined />}
+          allowClear
+        />
+        {branchSearchText ? (
+          <div style={{ marginBottom: 8, fontSize: 12, color: '#8c8c8c' }}>
+            匹配 {filteredBranches.length} / 共 {branches.length} 个分支
           </div>
-        );
-      })()}
+        ) : null}
+        {filteredBranches.length === 0 ? (
+          <div style={{ textAlign: 'center', padding: '20px', color: '#999' }}>
+            {branchSearchText ? '未找到匹配的分支' : '暂无可用分支'}
+          </div>
+        ) : (
+          <>
+            <div ref={listRef} style={{ maxHeight: 360, overflow: 'auto' }}>
+              {filteredBranches.map(({ branch, ranges }) => (
+                <div
+                  key={branch}
+                  className={`branch-switcher-item${selectedViewBranch === branch ? ' branch-switcher-item-selected' : ''}`}
+                  onClick={() => setSelectedViewBranch(branch)}
+                  style={{
+                    padding: '8px 12px',
+                    cursor: 'pointer',
+                    background: selectedViewBranch === branch ? '#eef2ff' : 'transparent',
+                    border: selectedViewBranch === branch ? '1px solid #4F46E5' : '1px solid transparent',
+                    borderRadius: 4,
+                    marginBottom: 4,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between'
+                  }}
+                  onMouseEnter={(e) => {
+                    if (selectedViewBranch !== branch) {
+                      e.currentTarget.style.background = '#f5f5f5';
+                    }
+                  }}
+                  onMouseLeave={(e) => {
+                    if (selectedViewBranch !== branch) {
+                      e.currentTarget.style.background = 'transparent';
+                    }
+                  }}
+                >
+                  <span className="branch-item-name" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
+                    <BranchesOutlined style={{ marginRight: 8 }} />
+                    <HighlightedText text={branch} ranges={ranges} />
+                  </span>
+                  <Space size="small" style={{ flexShrink: 0 }}>
+                    {branch === currentBranch && (
+                      <Tag color="green" style={{ margin: 0 }}>当前</Tag>
+                    )}
+                    {branch === originalBranch && branch !== currentBranch && (
+                      <Tag color="blue" style={{ margin: 0 }}>初始</Tag>
+                    )}
+                  </Space>
+                </div>
+              ))}
+            </div>
+            <div style={{ marginTop: 8, fontSize: 12, color: '#bfbfbf', textAlign: 'right' }}>
+              ↑↓ 选择 · Enter 确认
+            </div>
+          </>
+        )}
+      </div>
     </Modal>
   );
 }
