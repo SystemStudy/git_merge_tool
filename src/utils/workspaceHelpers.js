@@ -336,6 +336,28 @@ export const getTargetBranches = (mergeType, settings, customBranchInputs) => {
 };
 
 /**
+ * Modal.confirm 的 content 是静态 JSX：外层局部变量变化不会触发重新渲染。
+ * Select 若直接写成 value={局部变量}，会变成「受控但永不更新」——
+ * 用户点选其它选项后显示值仍停在初始项，表现为「点击没有反应」。
+ * 这里用组件内部 state 承载选择值，选择后自身重渲染，同时通过 onChange 回传调用方。
+ */
+const SelectWithState = ({ value: initialValue, options, placeholder, onChange }) => {
+  const [value, setValue] = React.useState(initialValue || undefined);
+  return (
+    <Select
+      style={{ width: '100%' }}
+      value={value}
+      placeholder={placeholder}
+      onChange={(next) => {
+        setValue(next);
+        onChange(next);
+      }}
+      options={options}
+    />
+  );
+};
+
+/**
  * 遴选时遇到冲突的分支已收集并跳过，分支循环结束后询问用户如何统一处理这些分支。
  * @param {Object} params
  * @param {string[]} params.conflictBranches - 遴选时存在冲突、被跳过的分支
@@ -392,11 +414,10 @@ export const promptConflictStrategy = ({ conflictBranches, cleanBranches, aiTool
             <div>· 手动处理：每次冲突都弹出冲突窗口，由你决定如何解决（与现在一致）</div>
           </div>
           {hasTools ? (
-            <Select
-              style={{ width: '100%' }}
-              value={selectedToolId || undefined}
-              onChange={(value) => { selectedToolId = value; }}
+            <SelectWithState
+              value={selectedToolId}
               options={aiTools.map((tool) => ({ label: tool.label, value: tool.id }))}
+              onChange={(value) => { selectedToolId = value; }}
             />
           ) : (
             <Alert
@@ -535,12 +556,11 @@ export const promptRemoteSelectForBranch = ({ branch, candidates }) => {
       content: (
         <div>
           <p>分支 {branch} 在以下远程仓库中都存在，请确认要推送到的远程仓库：</p>
-          <Select
-            style={{ width: '100%' }}
-            value={selectedRemote || undefined}
+          <SelectWithState
+            value={selectedRemote}
             placeholder="请选择远程仓库"
-            onChange={(value) => { selectedRemote = value; }}
             options={options}
+            onChange={(value) => { selectedRemote = value; }}
           />
         </div>
       ),
