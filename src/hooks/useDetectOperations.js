@@ -1,5 +1,6 @@
 import { useCallback } from 'react';
-import { message } from 'antd';
+import { message } from '../utils/feedback';
+
 import { validateCustomBranches as validateCustomBranchesUtil, sortCommitsByListOrderDesc, resolveBranchTargetForBranch, stashUncommittedChangesIfNeeded } from '../utils/workspaceHelpers';
 import { detectBranchConflicts } from '../utils/conflictDetect';
 
@@ -21,6 +22,8 @@ export function useDetectOperations({
   setVersionDetecting,
   setVersionDetectProgress,
   setVersionDetectResultModal,
+  // 任务结束回调：把检测结果上报给左侧工作区状态灯
+  onTaskResult,
 }) {
 
   const handleDetectConflicts = useCallback(async () => {
@@ -116,9 +119,15 @@ export function useDetectOperations({
       }
 
       setConflictResultModal({ visible: true, results });
+      const hasError = results.some(r => r.error);
+      onTaskResult?.(
+        !hasError,
+        hasError ? '部分分支检测失败' : `已检测 ${results.length} 个目标分支`
+      );
 
     } catch (error) {
       console.error(`[${new Date().toISOString()}] [handleDetectConflicts] 检测失败:`, error);
+      onTaskResult?.(false, `冲突检测失败: ${error.message}`);
       message.error('冲突检测失败: ' + error.message);
 
       try {
@@ -140,7 +149,7 @@ export function useDetectOperations({
       setConflictProgress(prev => ({ ...prev, visible: false }));
       await loadCurrentBranch();
     }
-  }, [selectedCommits, selectedTargetBranches, mergeType, currentBranch, currentUser, commitList, loadCurrentBranch, setConflictDetecting, setConflictProgress, setConflictResultModal]);
+  }, [selectedCommits, selectedTargetBranches, mergeType, currentBranch, currentUser, commitList, loadCurrentBranch, setConflictDetecting, setConflictProgress, setConflictResultModal, onTaskResult]);
 
   const handleDetectChanges = useCallback(async () => {
     if (selectedCommits.length === 0) {
@@ -284,18 +293,27 @@ export function useDetectOperations({
         commitSubjects
       });
 
+      const hasError = results.some(r => r.error);
+      onTaskResult?.(
+        !hasError,
+        hasError
+          ? '部分目标分支检测失败'
+          : allExist ? '所选提交在目标分支中均存在' : '部分变更在目标分支中不存在'
+      );
+
       if (allExist) {
         message.success('所选提交在目标分支中均存在');
       } else {
         message.warning('部分变更在目标分支中不存在');
       }
     } catch (error) {
+      onTaskResult?.(false, `检测变更失败: ${error.message}`);
       message.error('检测变更失败: ' + error.message);
     } finally {
       setChangeDetecting(false);
       setChangeDetectProgress(prev => ({ ...prev, visible: false }));
     }
-  }, [selectedCommits, selectedTargetBranches, mergeType, findCommitByHash, setChangeDetecting, setChangeDetectProgress, setChangeDetectResultModal]);
+  }, [selectedCommits, selectedTargetBranches, mergeType, findCommitByHash, setChangeDetecting, setChangeDetectProgress, setChangeDetectResultModal, onTaskResult]);
 
   const handleDetectVersion = useCallback(async () => {
     if (selectedCommits.length === 0) {
@@ -373,7 +391,13 @@ export function useDetectOperations({
         results: allResults
       });
 
+      const failed = allResults.some(r => r.error);
       const totalMatched = allResults.filter(r => r.tags?.matchedTag).length;
+      onTaskResult?.(
+        !failed,
+        failed ? '部分目标分支版本检测失败' : `检测完成，${totalMatched} 个分支匹配版本 tag`
+      );
+
       if (totalMatched > 0) {
         message.success(`检测完成，${totalMatched} 个分支找到匹配版本 tag`);
       } else {
@@ -381,12 +405,13 @@ export function useDetectOperations({
       }
     } catch (error) {
       console.error(`[${new Date().toISOString()}] [handleDetectVersion] 检测失败:`, error);
+      onTaskResult?.(false, `检测版本失败: ${error.message}`);
       message.error('检测版本失败: ' + error.message);
       setVersionDetectProgress(prev => ({ ...prev, visible: false }));
     } finally {
       setVersionDetecting(false);
     }
-  }, [selectedCommits, selectedTargetBranches, findCommitByHash, setVersionDetecting, setVersionDetectProgress, setVersionDetectResultModal]);
+  }, [selectedCommits, selectedTargetBranches, findCommitByHash, setVersionDetecting, setVersionDetectProgress, setVersionDetectResultModal, onTaskResult]);
 
   const handleOpenInBrowser = useCallback(async () => {
     try {

@@ -7,7 +7,9 @@
  *   因为装了不等于能用（未登录、令牌过期、内网不可达都会失败）。
  */
 import React, { useState, useEffect, useCallback } from 'react';
-import { Button, Tag, Space, Alert, Spin, Typography, Divider, Input, InputNumber, message } from 'antd';
+import { Button, Tag, Space, Alert, Spin, Typography, Divider, Input, InputNumber } from 'antd';
+import { message } from '../utils/feedback';
+
 import { ReloadOutlined, ApiOutlined, CheckCircleOutlined, UndoOutlined } from '@ant-design/icons';
 import { formatAiIpcError } from '../utils/aiHelpers';
 
@@ -171,11 +173,11 @@ const AgentSettingsPanel = ({ aiPrompt = '', onAiPromptChange, concurrency = 2, 
           <div
             key={tool.id}
             style={{
-              border: '1px solid #f0f0f0',
+              border: '1px solid var(--app-border)',
               borderRadius: 10,
               padding: 16,
               marginBottom: index === tools.length - 1 ? 0 : 12,
-              background: tool.available ? '#fafaff' : '#fff',
+              background: tool.available ? 'var(--app-card-bg)' : 'var(--app-surface-solid)',
             }}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
@@ -271,7 +273,7 @@ const AgentSettingsPanel = ({ aiPrompt = '', onAiPromptChange, concurrency = 2, 
           />
           <Text type="secondary">（1 = 串行，建议 2，最大 4）</Text>
         </Space>
-        <div style={{ marginTop: 8, fontSize: 12, color: '#8c8c8c' }}>
+        <div style={{ marginTop: 8, fontSize: 12, color: 'var(--app-text-tertiary)' }}>
           修改后点下方「保存设置」生效。
         </div>
       </div>
@@ -291,26 +293,26 @@ const AgentSettingsPanel = ({ aiPrompt = '', onAiPromptChange, concurrency = 2, 
         </Paragraph>
 
         <div style={{ marginBottom: 8 }}>
-          <div style={{ fontSize: 13, marginBottom: 4, color: '#595959' }}>① 内置规则（不可修改）</div>
+          <div style={{ fontSize: 13, marginBottom: 4, color: 'var(--app-text-secondary)' }}>① 内置规则（不可修改）</div>
           <div
             style={{
               maxHeight: 160,
               overflow: 'auto',
-              background: '#fafafa',
-              border: '1px solid #f0f0f0',
+              background: 'var(--app-hover-bg)',
+              border: '1px solid var(--app-border)',
               borderRadius: 8,
               padding: '10px 12px',
               fontSize: 12,
               whiteSpace: 'pre-wrap',
               fontFamily: 'Monaco, Consolas, monospace',
-              color: '#595959',
+              color: 'var(--app-text-secondary)',
             }}
           >
             {builtinRules || '（正在读取内置规则...）'}
           </div>
         </div>
 
-        <div style={{ fontSize: 13, marginBottom: 4, color: '#595959' }}>② 你的额外要求（可选）</div>
+        <div style={{ fontSize: 13, marginBottom: 4, color: 'var(--app-text-secondary)' }}>② 你的额外要求（可选）</div>
         <Input.TextArea
           value={aiPrompt}
           onChange={(e) => onAiPromptChange?.(e.target.value)}
@@ -318,7 +320,7 @@ const AgentSettingsPanel = ({ aiPrompt = '', onAiPromptChange, concurrency = 2, 
           placeholder={'例如：\n- 冲突双方都合理时，优先保留目标分支（HEAD）侧的写法\n- 注释和日志文案统一用中文\n- 合并后保持代码缩进与周围一致'}
           style={{ fontFamily: 'Monaco, Consolas, monospace', fontSize: 12 }}
         />
-        <div style={{ marginTop: 8, fontSize: 12, color: '#8c8c8c' }}>
+        <div style={{ marginTop: 8, fontSize: 12, color: 'var(--app-text-tertiary)' }}>
           修改后点下方「保存设置」生效。
           {aiPrompt.trim() && (
             <Button

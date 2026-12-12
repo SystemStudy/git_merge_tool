@@ -1,0 +1,33 @@
+/* 合并请求批量通过面板（独立文件：不依赖 MainWorkspace 是否已挂载） */
+.batch-mr-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.batch-mr-input {
+  font-family: 'Consolas', Monaco, monospace;
+  font-size: calc(var(--app-font-size) - 2px);
+}
+
+.batch-mr-progress {
+  font-size: calc(var(--app-font-size) - 1px);
+  color: var(--app-text-secondary);
+  word-break: break-all;
+}
+
+.batch-mr-results {
+  max-height: 200px;
+  overflow-y: auto;
+  border: 1px solid var(--app-border);
+  border-radius: 6px;
+  padding: 0 12px;
+}
+
+.batch-mr-result {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}

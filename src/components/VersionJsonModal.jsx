@@ -1,5 +1,8 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Modal, Button, Input, Divider, message } from 'antd';
+import { Button, Input, Divider } from 'antd';
+
+import { message, modal } from '../utils/feedback';
+
 import { PlusOutlined, MinusOutlined, CloseOutlined } from '@ant-design/icons';
 import { extractIssueAndDesc } from '../utils/versionJsonHelpers';
 
@@ -255,7 +258,7 @@ export const showVersionJsonDialog = async (selectedCommitsData) => {
       resolve(value);
     };
 
-    const { destroy } = Modal.confirm({
+    const { destroy } = modal.confirm({
       title: '补充 version.json 内容',
       width: 640,
       icon: null,

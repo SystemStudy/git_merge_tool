@@ -8,7 +8,9 @@
  * - not-available / error → 仅手动检查来源需要提示（主进程已过滤静默检查的结果）
  */
 import React, { useState, useEffect } from 'react';
-import { Button, Modal, Progress, Spin, message } from 'antd';
+import { Button, Modal, Progress, Spin } from 'antd';
+import { message } from '../utils/feedback';
+
 import { CloudDownloadOutlined, ReloadOutlined } from '@ant-design/icons';
 
 const UpdateManager = () => {
@@ -174,7 +176,7 @@ const UpdateManager = () => {
             <div
               style={{
                 padding: 12,
-                background: '#f5f5f5',
+                background: 'var(--app-hover-bg)',
                 borderRadius: 6,
                 maxHeight: 200,
                 overflow: 'auto',
@@ -223,7 +225,7 @@ const UpdateManager = () => {
           right: 16,
           zIndex: 1000,
           width: 250,
-          background: '#fff',
+          background: 'var(--app-surface-solid)',
           borderRadius: 8,
           boxShadow: '0 4px 12px rgba(0, 0, 0, 0.15)',
           padding: 12,
@@ -241,7 +243,7 @@ const UpdateManager = () => {
           status="active"
           icon={<CloudDownloadOutlined />}
         />
-        <div style={{ marginTop: 6, fontSize: 12, color: '#666' }}>
+        <div style={{ marginTop: 6, fontSize: 12, color: 'var(--app-text-secondary)' }}>
           已下载 {formatMB(progress.transferred)} / {formatMB(progress.total)}
         </div>
       </div>
@@ -271,10 +273,10 @@ const UpdateManager = () => {
         status="active"
         icon={<CloudDownloadOutlined />}
       />
-      <p style={{ marginTop: 12, color: '#666', fontSize: 13 }}>
+      <p style={{ marginTop: 12, color: 'var(--app-text-secondary)', fontSize: 13 }}>
         已下载 {formatMB(progress.transferred)} / {formatMB(progress.total)}
       </p>
-      <p style={{ marginBottom: 0, color: '#999', fontSize: 12 }}>
+      <p style={{ marginBottom: 0, color: 'var(--app-text-secondary)', fontSize: 12 }}>
         点击弹窗外区域可最小化到右上角，下载完成后请勿关闭应用 <ReloadOutlined />
       </p>
     </Modal>

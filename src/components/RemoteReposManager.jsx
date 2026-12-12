@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Button, Input, Space, Popconfirm, message, Empty } from 'antd';
+import { Button, Input, Space, Popconfirm, Empty } from 'antd';
+import { message } from '../utils/feedback';
+
 import { PlusOutlined, DeleteOutlined, ApiOutlined, EditOutlined } from '@ant-design/icons';
 
 const RemoteReposManager = () => {
@@ -120,18 +122,18 @@ const RemoteReposManager = () => {
               alignItems: 'center',
               gap: 12,
               padding: '12px 16px',
-              background: '#fafafa',
-              border: '1px solid #e8e8e8',
+              background: 'var(--app-hover-bg)',
+              border: '1px solid var(--app-border)',
               borderRadius: '8px',
               transition: 'all 0.3s ease',
               boxShadow: '0 1px 2px rgba(0,0,0,0.03)'
             }}
             onMouseEnter={e => {
-              e.currentTarget.style.borderColor = '#d9d9d9';
+              e.currentTarget.style.borderColor = 'var(--app-border)';
               e.currentTarget.style.boxShadow = '0 2px 8px rgba(0,0,0,0.06)';
             }}
             onMouseLeave={e => {
-              e.currentTarget.style.borderColor = '#e8e8e8';
+              e.currentTarget.style.borderColor = 'var(--app-border)';
               e.currentTarget.style.boxShadow = '0 1px 2px rgba(0,0,0,0.03)';
             }}
           >
@@ -166,7 +168,7 @@ const RemoteReposManager = () => {
                     style={{
                       fontWeight: 600,
                       fontSize: '14px',
-                      color: '#1890ff'
+                      color: 'var(--app-accent)'
                     }}
                   >
                     {repo.name}
@@ -182,7 +184,7 @@ const RemoteReposManager = () => {
                 <span
                   className="repo-item-url"
                   style={{
-                    color: '#8c8c8c',
+                    color: 'var(--app-text-tertiary)',
                     fontSize: '13px',
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
@@ -204,8 +206,8 @@ const RemoteReposManager = () => {
           style={{
             marginTop: 12,
             padding: '16px',
-            background: '#f5f5f5',
-            border: '1px dashed #d9d9d9',
+            background: 'var(--app-hover-bg)',
+            border: '1px dashed var(--app-border)',
             borderRadius: '8px'
           }}
         >

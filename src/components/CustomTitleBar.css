@@ -1,18 +1,19 @@
 .custom-titlebar {
   height: 40px;
-  background: #ffffff;
+  background: var(--app-titlebar-bg);
   display: flex;
   align-items: center;
   padding: 0 0 0 16px;
   -webkit-app-region: drag;
   user-select: none;
   flex-shrink: 0;
-  border-bottom: 1px solid #f0f0f0;
+  border-bottom: 1px solid var(--app-border);
+  backdrop-filter: blur(var(--app-panel-blur));
 }
 
 .titlebar-title {
-  color: #30415c;
-  font-size: 14px;
+  color: var(--app-text);
+  font-size: var(--app-font-size);
   font-weight: 500;
   display: flex;
   align-items: center;
@@ -21,8 +22,8 @@
 }
 
 .titlebar-project {
-  color: rgba(64, 82, 108, 0.85);
-  font-size: 13px;
+  color: var(--app-text-secondary);
+  font-size: calc(var(--app-font-size) - 1px);
   margin-left: 16px;
   white-space: nowrap;
   overflow: hidden;
@@ -49,7 +50,7 @@
   justify-content: center;
   border: none;
   background: transparent;
-  color: #30415c;
+  color: var(--app-text);
   cursor: pointer;
   outline: none;
   padding: 0;
@@ -57,14 +58,14 @@
 }
 
 .titlebar-btn:hover {
-  background-color: #e8e8e8;
+  background-color: var(--app-hover-bg);
 }
 
 .titlebar-btn:active {
-  background-color: #d0d0d0;
+  background-color: var(--app-active-bg);
 }
 
-/* 关闭按钮 hover 为红色 */
+/* 关闭按钮 hover 为红色（Windows 桌面习惯，各主题保持一致） */
 .titlebar-btn-close:hover {
   background-color: #e81123;
   color: #ffffff;

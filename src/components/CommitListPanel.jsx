@@ -15,6 +15,7 @@ import {
   ClearOutlined,
   ReloadOutlined,
   CloseCircleOutlined,
+  MergeCellsOutlined,
 } from '@ant-design/icons';
 import { CommitItem } from './CommitList';
 
@@ -35,6 +36,7 @@ const CommitListPanel = ({
   loadMoreCommits,
   commitsListRef,
   onClearSelection,
+  onSquashCommits,
 }) => {
   return (
     <div className="commits-section">
@@ -48,14 +50,24 @@ const CommitListPanel = ({
             prefix={<SearchOutlined />}
           />
           {selectedCommitsSet.size > 0 && (
-            <span style={{ fontSize: '13px', color: '#4F46E5', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+            <span style={{ fontSize: '13px', color: 'var(--app-accent)', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
               已选中 {selectedCommitsSet.size} 条记录
               <CloseCircleOutlined
-                style={{ cursor: 'pointer', fontSize: '14px', color: '#999' }}
+                style={{ cursor: 'pointer', fontSize: '14px', color: 'var(--app-text-secondary)' }}
                 onClick={() => onClearSelection?.()}
                 title="取消全部选中"
               />
             </span>
+          )}
+          {selectedCommitsSet.size > 1 && (
+            <Button
+              size="small"
+              icon={<MergeCellsOutlined />}
+              onClick={() => onSquashCommits?.()}
+              title="把选中的连续提交压缩成一条"
+            >
+              合并提交
+            </Button>
           )}
         </div>
         <Space>
@@ -87,8 +99,9 @@ const CommitListPanel = ({
       <div 
         ref={commitsListRef}
         className="commits-list"
-        style={{ 
-          height: 'calc(100vh - 320px)', 
+        style={{
+          flex: 1,
+          minHeight: 0,
           overflowY: 'auto',
           overflowX: 'hidden'
         }}
@@ -102,13 +115,14 @@ const CommitListPanel = ({
         }}
       >
         {loading && filteredCommits.length === 0 && (
-          <div style={{ textAlign: 'center', padding: '40px' }}>
-            <Spin tip="正在加载提交记录..." />
+          <div style={{ textAlign: 'center', padding: '40px', color: 'var(--app-text-secondary)' }}>
+            <Spin />
+            <div style={{ marginTop: 12, fontSize: 13 }}>正在加载提交记录...</div>
           </div>
         )}
         
         {filteredCommits.length === 0 && !loading && (
-          <div style={{ textAlign: 'center', padding: '40px', color: '#999' }}>
+          <div style={{ textAlign: 'center', padding: '40px', color: 'var(--app-text-secondary)' }}>
             暂无提交记录
           </div>
         )}
@@ -131,7 +145,7 @@ const CommitListPanel = ({
         )}
         
         {!hasMoreCommits && filteredCommits.length > 0 && (
-          <div style={{ textAlign: 'center', padding: '20px', color: '#999', fontSize: '12px' }}>
+          <div style={{ textAlign: 'center', padding: '20px', color: 'var(--app-text-secondary)', fontSize: '12px' }}>
             已加载全部提交记录
           </div>
         )}

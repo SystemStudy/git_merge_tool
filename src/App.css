@@ -1,6 +1,8 @@
 .app-layout {
   height: 100vh;
-  background: #f8f9fc;
+  background-color: var(--app-bg);
+  background-image: var(--app-bg-image);
+  background-attachment: fixed;
   display: flex;
   flex-direction: column;
 }
@@ -8,23 +10,47 @@
 .app-content {
   padding: 0;
   flex: 1;
+  min-height: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;
 }
 
-/* 多页签面板容器：所有页签内容保持挂载，仅显示激活页签（切换时不丢失状态）
-   必须是纵向栈：面板只声明了 height:100%，靠交叉轴 stretch 撑满宽度；
-   若为横向 flex，WelcomePage 等按内容收缩，右侧会出现空白 */
-.workspace-tab-panels {
+/* 侧边栏 + 画布：组件之间不留空隙，靠背景色差与细分隔线区分 */
+.app-shell {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  gap: 0;
+  padding: 0;
+}
+
+/* 中间画布：呈现当前在左侧工作区选中的内容 */
+.app-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--app-surface);
+  border: none;
+  border-radius: 0;
+  backdrop-filter: blur(var(--app-panel-blur));
+  overflow: hidden;
+}
+
+/* 所有打开过的项目面板保持挂载，仅显示当前激活项（切换时不丢失状态，
+   批量合并请求也能在后台继续执行） */
+.canvas-stack {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
 }
 
-.workspace-tab-panel {
+.canvas-panel {
   flex: 1;
   min-width: 0;
   min-height: 0;
@@ -32,6 +58,43 @@
   flex-direction: column;
 }
 
-.workspace-tab-panel-active {
+.canvas-panel.is-active {
   display: flex;
+}
+
+/* 空画布：极简占位，不构成欢迎页 */
+.canvas-empty {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--app-text-tertiary);
+  user-select: none;
+}
+
+.canvas-empty-icon {
+  width: 52px;
+  height: 52px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 16px;
+  background: var(--app-hover-bg);
+  color: var(--app-text-tertiary);
+  font-size: 22px;
+  margin-bottom: 8px;
+}
+
+.canvas-empty-title {
+  font-size: var(--app-font-size);
+  font-weight: 500;
+  color: var(--app-text-secondary);
+}
+
+.canvas-empty-desc {
+  font-size: calc(var(--app-font-size) - 2px);
+  color: var(--app-text-tertiary);
 }

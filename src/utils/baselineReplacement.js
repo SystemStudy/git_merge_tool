@@ -3,7 +3,8 @@
  * 从 MainWorkspace.js 中抽取
  */
 import { decideDirection } from './versionBaseline';
-import { message } from 'antd';
+import { message } from './feedback';
+
 
 /**
  * cherry-pick 后版本基线替换 + squash into parent（归并）。

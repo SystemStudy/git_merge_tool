@@ -18,6 +18,7 @@
 
 /** 兜底方法名：即使运行时无法枚举 contextBridge 对象的属性，也能覆盖到 */
 const FALLBACK_METHODS = [
+  'bootstrap',
   'getBranches', 'getCurrentBranch', 'getCommits', 'getAllCommits', 'getUserConfig',
   'fetch', 'pull', 'forceSyncBranch', 'resolvePushTarget', 'checkout', 'cherryPick', 'push',
   'createBranch', 'deleteLocalBranch', 'deleteRemoteBranch', 'hasUncommittedChanges',

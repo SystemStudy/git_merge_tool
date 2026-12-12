@@ -5,8 +5,106 @@ const path = require('path');
 const fs = require('fs');
 const { dialog, shell } = require('electron');
 const archiver = require('archiver');
-const { exec } = require('child_process');
+const { exec, execFile } = require('child_process');
 const { formatTimestamp } = require('./utils');
+
+// ---------------- 系统字体枚举（应用设置 → 界面字体） ----------------
+
+// 字体列表整个进程生命周期内基本不变，读取一次后缓存，避免每次打开设置都启动外部命令
+let fontCache = null;
+
+/** 执行外部命令并按 UTF-8 取回 stdout；失败/超时返回空串 */
+function runCommand(file, args, timeout = 15000) {
+  return new Promise((resolve) => {
+    execFile(file, args, { timeout, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
+      resolve(error ? '' : String(stdout || ''));
+    });
+  });
+}
+
+/**
+ * 规范化字体家族名：去掉注册表里的格式后缀、控制字符，按大小写去重并排序。
+ */
+function normalizeFontNames(rawNames) {
+  const seen = new Set();
+  const fonts = [];
+  for (const raw of rawNames) {
+    const name = String(raw || '')
+      .replace(/\((TrueType|OpenType|Type 1|Adobe Type 1)([^)]*)\)/gi, '')
+      .replace(/[\u0000-\u001f\u007f]/g, '')
+      .trim();
+    if (!name || name.length > 80) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    fonts.push(name);
+  }
+  return fonts.sort((a, b) => a.localeCompare(b, 'zh-Hans-CN', { sensitivity: 'base' }));
+}
+
+/**
+ * Windows：优先用 GDI+ 枚举已安装的字体家族（准确，不会把 Bold/Italic 当成家族名）；
+ * 失败时回退到注册表字体表项。脚本内强制 UTF-8 输出，避免中文家族名乱码。
+ */
+async function listFontsWindows() {
+  const script = [
+    '$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    'try {',
+    '  Add-Type -AssemblyName System.Drawing -ErrorAction Stop',
+    '  [System.Drawing.FontFamily]::Families | ForEach-Object { $_.Name }',
+    '} catch {',
+    "  $keys = @('HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts','HKCU:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts')",
+    '  foreach ($k in $keys) {',
+    '    if (Test-Path $k) {',
+    "      (Get-ItemProperty $k).PSObject.Properties | Where-Object { $_.Name -notmatch '^(PS|\\()' } | ForEach-Object { $_.Name }",
+    '    }',
+    '  }',
+    '}',
+  ].join('\n');
+
+  const out = await runCommand('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 20000);
+  const names = out.split(/\r?\n/).flatMap((line) => line.split(/\s*&\s*/));
+  return { fonts: normalizeFontNames(names), source: 'windows' };
+}
+
+/** macOS：优先 fontconfig（若安装），否则解析 system_profiler 的字体信息 */
+async function listFontsMac() {
+  const fcOut = await runCommand('fc-list', [':', 'family'], 10000);
+  if (fcOut.trim()) {
+    return {
+      fonts: normalizeFontNames(fcOut.split(/\r?\n/).flatMap((line) => line.split(','))),
+      source: 'fontconfig',
+    };
+  }
+  const out = await runCommand('system_profiler', ['SPFontsDataType'], 30000);
+  const names = [...out.matchAll(/^\s*Family:\s*(.+)$/gm)].map((match) => match[1]);
+  return { fonts: normalizeFontNames(names), source: 'system_profiler' };
+}
+
+/** Linux：fontconfig */
+async function listFontsLinux() {
+  const out = await runCommand('fc-list', [':', 'family'], 10000);
+  return {
+    fonts: normalizeFontNames(out.split(/\r?\n/).flatMap((line) => line.split(','))),
+    source: 'fontconfig',
+  };
+}
+
+async function listSystemFonts(force = false) {
+  if (fontCache && !force) return fontCache;
+
+  let result = { fonts: [], source: 'unknown' };
+  try {
+    if (process.platform === 'win32') result = await listFontsWindows();
+    else if (process.platform === 'darwin') result = await listFontsMac();
+    else result = await listFontsLinux();
+  } catch (error) {
+    console.error(`[system-list-fonts] 读取系统字体失败: ${error.message}`);
+  }
+
+  fontCache = { success: true, fonts: result.fonts, source: result.source };
+  return fontCache;
+}
 
 module.exports = function registerSystemHandlers(ipcMain, { mainWindow, store, projectStore, getProjectPath, getLogFilePath, openProject, setActiveProject }) {
   // 窗口控制 — 最小化
@@ -46,6 +144,21 @@ module.exports = function registerSystemHandlers(ipcMain, { mainWindow, store, p
     return { success: true };
   });
 
+  // 按给定顺序重排最近项目（工作区手动拖拽排序，只调整顺序不增删记录）
+  ipcMain.handle('reorder-recent-projects', (event, orderedPaths) => {
+    return { success: true, projects: projectStore.reorderRecentProjects(orderedPaths) };
+  });
+
+  // 读取工作区布局（文件夹树 + 项目归属）
+  ipcMain.handle('get-workspace-layout', () => {
+    return projectStore.getWorkspaceLayout();
+  });
+
+  // 保存工作区布局（主进程统一做数据校验后落库）
+  ipcMain.handle('save-workspace-layout', (event, layout) => {
+    return { success: true, layout: projectStore.setWorkspaceLayout(layout) };
+  });
+
   // 选择目录
   ipcMain.handle('select-directory', async () => {
     const result = await dialog.showOpenDialog(mainWindow, {
@@ -78,6 +191,19 @@ module.exports = function registerSystemHandlers(ipcMain, { mainWindow, store, p
   ipcMain.handle('save-settings', (event, settings) => {
     store.set('settings', settings);
     return { success: true };
+  });
+
+  // 读取当前操作系统已安装的字体（应用设置里的界面字体下拉）
+  // options.force=true 时跳过进程内缓存，重新读取（设置页的「刷新字体」按钮）
+  ipcMain.handle('system-list-fonts', async (event, options = {}) => {
+    try {
+      const result = await listSystemFonts(Boolean(options?.force));
+      console.debug(`[system-list-fonts] 读取到 ${result.fonts.length} 个字体（${result.source}）`);
+      return result;
+    } catch (error) {
+      console.error(`[system-list-fonts] 读取系统字体失败: ${error.message}`);
+      return { success: false, fonts: [], error: error.message };
+    }
   });
 
   /** 分支配置导入导出的文件标识，避免把任意 JSON 当作配置导入 */

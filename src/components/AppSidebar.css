@@ -1,0 +1,148 @@
+/* 左侧边栏：品牌 / 主操作 / 额外功能区 / 工作区 / 设置
+   与画布之间不留空隙，用略深的接近色 + 一条细分隔线区分 */
+.app-sidebar {
+  width: 264px;
+  flex: 0 0 264px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--app-section-bg);
+  border: none;
+  border-right: var(--app-border-width) solid var(--app-border);
+  border-radius: 0;
+  backdrop-filter: blur(var(--app-panel-blur));
+  overflow: hidden;
+}
+
+.sidebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 14px 10px;
+  flex-shrink: 0;
+}
+
+.sidebar-logo {
+  width: 30px;
+  height: 30px;
+  flex: 0 0 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9px;
+  background: var(--app-accent-soft);
+  color: var(--app-accent);
+  font-size: 16px;
+}
+
+.sidebar-brand-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.sidebar-brand-name {
+  font-size: var(--app-font-size);
+  font-weight: 600;
+  color: var(--app-text);
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.sidebar-brand-sub {
+  font-size: calc(var(--app-font-size) - 5px);
+  letter-spacing: 0.14em;
+  color: var(--app-text-tertiary);
+  line-height: 1.4;
+}
+
+/* 主操作：选择项目目录 */
+.sidebar-primary-btn {
+  margin: 4px 12px 10px;
+  height: 38px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: var(--app-border-width) solid var(--app-border);
+  border-radius: 10px;
+  background: var(--app-surface-hover);
+  color: var(--app-text);
+  font-size: calc(var(--app-font-size) - 1px);
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.sidebar-primary-btn:hover:not(:disabled) {
+  background: var(--app-card-hover-bg);
+  border-color: var(--app-border-strong);
+}
+
+.sidebar-primary-btn:disabled {
+  cursor: default;
+  opacity: 0.7;
+}
+
+/* 额外功能区 */
+.sidebar-section {
+  padding: 0 8px 2px;
+  flex-shrink: 0;
+}
+
+.sidebar-item {
+  width: 100%;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--app-text-secondary);
+  font-size: calc(var(--app-font-size) - 1px);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.sidebar-item:hover {
+  background: var(--app-hover-bg);
+  color: var(--app-text);
+}
+
+.sidebar-item.is-active {
+  background: var(--app-active-bg);
+  color: var(--app-text);
+  font-weight: 500;
+}
+
+.sidebar-item-icon {
+  flex: 0 0 16px;
+  width: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  color: var(--app-text-tertiary);
+}
+
+.sidebar-item.is-active .sidebar-item-icon {
+  color: var(--app-accent);
+}
+
+.sidebar-item-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 底部：应用设置 */
+.sidebar-footer {
+  flex-shrink: 0;
+  padding: 8px;
+  border-top: 1px solid var(--app-border);
+}

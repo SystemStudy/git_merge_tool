@@ -37,30 +37,164 @@ function setRecentProjects(projects) {
 }
 
 /**
- * 把项目加入最近列表（已存在则移到最前）。
+ * 把项目加入最近列表。
  *
- * 不再限制保留条数：早期版本只保留最近 10 个，打开第 11 个项目时
- * 最早打开的项目会被挤掉（表现为列表"窗口滑动"）。现在全部保留，
- * 由欢迎页的搜索框和整体滚动来承载任意数量的项目。
+ * 顺序规则（与界面的工作区一致）：
+ * - 新项目默认追加到列表末尾，不再插到最前；
+ * - 已存在的项目只更新时间，保持用户手动拖拽后的位置；
+ * - 不再限制保留条数，全部保留，由搜索框和整体滚动承载。
  */
 function addRecentProject(projectPath, projectName) {
   const projects = getRecentProjects();
+  const lastOpened = new Date().toISOString();
+  const existingIndex = projects.findIndex(p => p.path === projectPath);
 
-  const next = [
-    {
-      path: projectPath,
-      name: projectName,
-      lastOpened: new Date().toISOString()
-    },
-    ...projects.filter(p => p.path !== projectPath)
-  ];
+  if (existingIndex >= 0) {
+    const next = projects.slice();
+    next[existingIndex] = { ...next[existingIndex], name: projectName, lastOpened };
+    setRecentProjects(next);
+    return;
+  }
 
-  setRecentProjects(next);
+  setRecentProjects([
+    ...projects,
+    { path: projectPath, name: projectName, lastOpened }
+  ]);
 }
 
-/** 从最近列表移除项目 */
+/**
+ * 按给定顺序重排最近项目（工作区手动拖拽排序）。
+ *
+ * 只调整已存在项目的位置，不新增/删除记录；顺序里缺失的项目
+ * （例如拖拽期间另一个窗口新打开了项目）保持原有相对顺序追加到末尾，
+ * 避免数据丢失。
+ */
+function reorderRecentProjects(orderedPaths) {
+  const projects = getRecentProjects();
+  if (projects.length === 0) return projects;
+
+  const byPath = new Map(projects.map(p => [p.path, p]));
+  const next = [];
+
+  for (const projectPath of Array.isArray(orderedPaths) ? orderedPaths : []) {
+    const item = byPath.get(projectPath);
+    if (!item) continue;
+    next.push(item);
+    byPath.delete(projectPath);
+  }
+  for (const project of projects) {
+    const item = byPath.get(project.path);
+    if (item) next.push(item);
+  }
+
+  const changed = next.some((project, index) => project.path !== projects[index].path);
+  if (changed) {
+    setRecentProjects(next);
+  }
+  return next;
+}
+
+/** 从最近列表移除项目（同时清理工作区里的文件夹归属） */
 function removeRecentProject(projectPath) {
   setRecentProjects(getRecentProjects().filter(p => p.path !== projectPath));
+
+  const layout = getWorkspaceLayout();
+  if (layout.assignments && projectPath in layout.assignments) {
+    delete layout.assignments[projectPath];
+    setWorkspaceLayout(layout);
+  }
+}
+
+// ---------------- 工作区布局（文件夹树 + 项目归属） ----------------
+
+const WORKSPACE_FOLDER_LIMIT = 500;
+const WORKSPACE_ASSIGNMENT_LIMIT = 2000;
+const FOLDER_NAME_LIMIT = 60;
+
+/** 工作区布局的默认值 */
+function emptyWorkspaceLayout() {
+  return { folders: [], assignments: {} };
+}
+
+/**
+ * 校验并收敛渲染进程提交的工作区布局，避免异常数据污染配置文件：
+ * - 文件夹只保留 id / name / parentId / createdAt；
+ * - 丢弃空 id、空名称、重复 id；
+ * - 清理指向不存在父级的 parentId，并打破父子环路；
+ * - assignments 只保留 字符串路径 -> 字符串文件夹 id 的映射。
+ */
+function sanitizeWorkspaceLayout(layout) {
+  const source = layout && typeof layout === 'object' ? layout : {};
+  const rawFolders = Array.isArray(source.folders)
+    ? source.folders.slice(0, WORKSPACE_FOLDER_LIMIT)
+    : [];
+
+  const folders = [];
+  const seenIds = new Set();
+  for (const folder of rawFolders) {
+    if (!folder || typeof folder !== 'object') continue;
+    const id = typeof folder.id === 'string' ? folder.id.trim() : '';
+    const name = typeof folder.name === 'string' ? folder.name.trim().slice(0, FOLDER_NAME_LIMIT) : '';
+    if (!id || !name || seenIds.has(id)) continue;
+    seenIds.add(id);
+    folders.push({
+      id,
+      name,
+      parentId: typeof folder.parentId === 'string' && folder.parentId ? folder.parentId : null,
+      createdAt: typeof folder.createdAt === 'string' ? folder.createdAt : new Date().toISOString()
+    });
+  }
+
+  // 清理无效父级
+  const byId = new Map(folders.map(folder => [folder.id, folder]));
+  for (const folder of folders) {
+    if (folder.parentId && (!byId.has(folder.parentId) || folder.parentId === folder.id)) {
+      folder.parentId = null;
+    }
+  }
+
+  // 打破环路：从任一节点向上追溯，超过总数说明存在环，把该节点提升到根
+  for (const folder of folders) {
+    let cursor = folder;
+    let hops = 0;
+    while (cursor.parentId && hops <= folders.length) {
+      cursor = byId.get(cursor.parentId);
+      if (!cursor) break;
+      hops += 1;
+    }
+    if (hops > folders.length) {
+      folder.parentId = null;
+    }
+  }
+
+  const assignments = {};
+  const rawAssignments = source.assignments && typeof source.assignments === 'object'
+    ? source.assignments
+    : {};
+  let count = 0;
+  for (const [projectPath, folderId] of Object.entries(rawAssignments)) {
+    if (count >= WORKSPACE_ASSIGNMENT_LIMIT) break;
+    if (typeof projectPath !== 'string' || !projectPath) continue;
+    if (typeof folderId !== 'string' || !byId.has(folderId)) continue;
+    assignments[projectPath] = folderId;
+    count += 1;
+  }
+
+  return { folders, assignments };
+}
+
+/** 读取工作区布局 */
+function getWorkspaceLayout() {
+  const stored = projectStore.get('workspaceLayout');
+  if (!stored || typeof stored !== 'object') return emptyWorkspaceLayout();
+  return sanitizeWorkspaceLayout(stored);
+}
+
+/** 写入工作区布局（落库前统一做数据校验） */
+function setWorkspaceLayout(layout) {
+  const sanitized = sanitizeWorkspaceLayout(layout);
+  projectStore.set('workspaceLayout', sanitized);
+  return sanitized;
 }
 
 /**
@@ -128,5 +262,8 @@ module.exports = {
   setRecentProjects,
   addRecentProject,
   removeRecentProject,
-  migrateFromLegacyStore
+  reorderRecentProjects,
+  migrateFromLegacyStore,
+  getWorkspaceLayout,
+  setWorkspaceLayout
 };

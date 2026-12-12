@@ -1,5 +1,8 @@
 import React from 'react';
-import { Modal, Button, Input, message } from 'antd';
+import { Button, Input } from 'antd';
+
+import { message, modal } from './feedback';
+
 
 // 提交信息中昆仑单号的匹配格式：fix(feat): #MKR-XXXX ...
 const ISSUE_PATTERN = /#([A-Za-z]+-\d+)/;
@@ -59,7 +62,7 @@ export const showModuleNameDialog = async (branchName) => {
   return await new Promise((resolve) => {
     let inputValue = '';
 
-    const { destroy } = Modal.confirm({
+    const { destroy } = modal.confirm({
       title: '缺少 version.json',
       width: 560,
       bodyStyle: { padding: '20px 24px' },

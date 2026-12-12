@@ -1,4 +1,6 @@
-import { message, Modal } from 'antd';
+
+import { message, modal } from '../utils/feedback';
+
 import { applyBaselineReplacementAndSquash } from '../utils/baselineReplacement';
 import { isMultiLanguageConflict } from '../utils/mergeUtils';
 import { showSkipAbortDialog, sortCommitsByListOrderDesc } from '../utils/workspaceHelpers';
@@ -525,7 +527,7 @@ export async function runCherryPickLoop(params) {
       }
 
       const shouldSkip = await new Promise((resolve) => {
-        Modal.confirm({
+        modal.confirm({
           title: `分支 ${targetBranch} 无需要合并的内容`,
           content: hadEmptyCommit
             ? '该提交的冲突解决后，内容与目标分支完全一致（改动已被目标分支的现有写法覆盖），没有产生新的提交。是否跳过此分支继续操作？'

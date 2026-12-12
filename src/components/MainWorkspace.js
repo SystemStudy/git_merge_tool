@@ -1,14 +1,9 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 
-import {
-  Layout,
-  Button,
-  Space,
-  Tag,
-  message,
-  Drawer,
-  Spin,
-} from 'antd';
+import { Layout, Button, Space, Tag, Drawer } from 'antd';
+
+import { message, modal } from '../utils/feedback';
+
 import {
   ReloadOutlined,
   BranchesOutlined,
@@ -18,7 +13,6 @@ import {
 import './MainWorkspace.css';
 import { mergeMultiLanguageContent } from '../utils/mergeUtils';
 import { performanceMonitor } from '../utils/performanceUtils';
-import SettingsForm from './SettingsForm';
 import RemoteReposManager from './RemoteReposManager';
 import OperationPanel from './OperationPanel';
 import CommitListPanel from './CommitListPanel';
@@ -37,6 +31,8 @@ import {
   VersionDetectProgressModal,
   VersionDetectResultModal,
   BranchSwitcherModal,
+  SquashCommitsModal,
+  ForcePushModal,
   RefreshLoadingModal,
 } from './ProgressModals';
 import { useDetectOperations } from '../hooks/useDetectOperations';
@@ -45,8 +41,16 @@ import { useCreateMergeBranch } from '../hooks/useCreateMergeBranch';
 
 const { Header, Content } = Layout;
 
-const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
+const MainWorkspace = ({
+  project,
+  refreshToken,
+  settingsRevision,
+  onOpenSettings,
+  onTaskStatus,
+}) => {
   const [branches, setBranches] = useState([]);
+  // 分支列表首次加载中：切换分支弹窗内显示「正在加载…」，而不是阻塞弹窗出现
+  const [branchesLoading, setBranchesLoading] = useState(false);
   const [currentBranch, setCurrentBranch] = useState('');
   const [commits, setCommits] = useState([]);
   const [selectedCommits, setSelectedCommits] = useState([]);
@@ -57,7 +61,6 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
   const [refreshing, setRefreshing] = useState(false); // 刷新 / 加载提交内容时的弹窗 loading 态
   const [loadingMore, setLoadingMore] = useState(false);
   const [settings, setSettings] = useState({});
-  const [settingsVisible, setSettingsVisible] = useState(false);
   const [repoManagerVisible, setRepoManagerVisible] = useState(false);
   const [searchText, setSearchText] = useState('');
   const [debouncedSearchText, setDebouncedSearchText] = useState('');
@@ -69,6 +72,21 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
   const searchDebouncerRef = useRef(null);
   const loadedViewBranchRef = useRef(null); // 记录已加载 commits 的分支；相同则跳过 viewBranch useEffect 重复加载，避免进入项目（StrictMode 双挂载）时刷新弹窗闪现
   const [initialized, setInitialized] = useState(false);
+  // 首屏数据加载中：只在提交列表内显示 loading，不再遮挡整个工作区
+  const [initialLoading, setInitialLoading] = useState(true);
+  // 合并提交（压缩选中提交）弹窗状态
+  const [squashModal, setSquashModal] = useState({
+    visible: false, count: 0, title: '', description: '', shas: [],
+    remotePushed: false, remote: '', remoteBranch: '', remoteRef: '',
+  });
+  const [squashing, setSquashing] = useState(false);
+  // 强制推送远程分支弹窗（合并提交成功后，远程已有旧历史时询问）
+  const [forcePushModal, setForcePushModal] = useState({ visible: false, input: '', remoteRef: '', loading: false });
+  // 首屏加载只发起一次（StrictMode 下 effect 会执行两次）
+  const initStartedRef = useRef(false);
+  // 分支列表懒加载：缓存已取到的列表与进行中的请求
+  const branchesRef = useRef([]);
+  const branchesRequestRef = useRef(null);
   const [viewBranch, setViewBranch] = useState(''); // 当前查看的分支（用于显示提交记录）
   const [originalBranch, setOriginalBranch] = useState(''); // 用户的初始分支（操作后恢复至此）
   const [branchSwitcherVisible, setBranchSwitcherVisible] = useState(false);
@@ -139,6 +157,48 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
     selectedCommitsRef.current = new Set(selectedCommits);
   }, [selectedCommits]);
   
+  // ---------------- 任务状态（左侧工作区状态灯） ----------------
+
+  // 正在执行的任务：遴选推送 / 创建合并分支（loading）+ 三种检测
+  const isTaskRunning = Boolean(
+    loading || conflictDetecting || changeDetecting || versionDetecting
+  );
+  // 本次任务是否已经上报过最终结果（成功/失败）；用于区分「完成」与「用户取消」
+  const taskResultReportedRef = useRef(false);
+  const wasTaskRunningRef = useRef(false);
+  const projectPath = project?.path;
+
+  const reportTaskResult = useCallback((success, detail) => {
+    taskResultReportedRef.current = true;
+    onTaskStatus?.(projectPath, success ? 'success' : 'error', detail || '');
+  }, [onTaskStatus, projectPath]);
+
+  useEffect(() => {
+    if (isTaskRunning && !wasTaskRunningRef.current) {
+      taskResultReportedRef.current = false;
+      onTaskStatus?.(projectPath, 'running', '项目任务执行中');
+    } else if (!isTaskRunning && wasTaskRunningRef.current && !taskResultReportedRef.current) {
+      // 操作在校验/取消阶段提前结束：清掉黄灯，不当作成功或失败
+      onTaskStatus?.(projectPath, 'idle');
+    }
+    wasTaskRunningRef.current = isTaskRunning;
+  }, [isTaskRunning, onTaskStatus, projectPath]);
+
+  // 设置被其他位置（应用设置抽屉）保存后，重新读取，保证分支配置/Agent 配置是最新的
+  const settingsRevisionRef = useRef(settingsRevision);
+  useEffect(() => {
+    if (settingsRevisionRef.current === settingsRevision) return;
+    settingsRevisionRef.current = settingsRevision;
+    (async () => {
+      try {
+        const stored = await window.electronAPI.settings.get();
+        setSettings(stored || {});
+      } catch (error) {
+        console.warn('[MainWorkspace] 重新加载设置失败:', error.message);
+      }
+    })();
+  }, [settingsRevision]);
+
   // 从 commits（分页）和 allCommits（搜索全量）两个数据源查找提交
   const findCommitByHash = useCallback((hash) => {
     return commits.find(c => c.hash === hash) || allCommits.find(c => c.hash === hash);
@@ -439,44 +499,59 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
 
   // 加载初始数据
   useEffect(() => {
-    const timestamp = new Date().toISOString();
-    console.log(`[${timestamp}] [useEffect init] 组件初始化，开始加载数据`);
-    
-    const init = async () => {
-      try {
-        console.log(`[${timestamp}] [init] 开始异步初始化...`);
-        await loadSettings();
-        console.log(`[${timestamp}] [init] 设置加载完成`);
-        
-        await loadCurrentUser();
-        console.log(`[${timestamp}] [init] 用户配置加载完成`);
-        
-        await loadBranches();
-        console.log(`[${timestamp}] [init] 分支加载完成`);
+    // StrictMode 下 effect 会执行两次（开发环境），这里只保留第一次，
+    // 避免同一套首屏请求被重复发起
+    if (initStartedRef.current) return;
+    initStartedRef.current = true;
 
-        const branch = await loadCurrentBranch();
-        console.log(`[${timestamp}] [init] 当前分支加载完成`);
+    (async () => {
+      const timestamp = new Date().toISOString();
+      console.log(`[${timestamp}] [useEffect init] 组件初始化，开始加载首屏数据`);
+
+      try {
+        // 一次 IPC 取回首屏所需数据：主进程内部并发执行 git 命令，
+        // 替代原先 settings / 用户配置 / 分支 / 当前分支 / 提交 的串行请求。
+        // 分支列表首屏用不到，按需懒加载（打开切换弹窗 / 指定分支合并时再取）。
+        const data = await window.electronAPI.git.bootstrap();
+
+        if (data?.settings) setSettings(data.settings);
+        if (data?.user) setCurrentUser(data.user);
+
+        const branch = data?.currentBranch || '';
+        setCurrentBranch(branch);
 
         if (branch) {
           setViewBranch(branch);
           setOriginalBranch(branch);
-          // 首屏提交纳入初始化加载（静默，不弹刷新弹窗），并记录已加载分支，
-          // 避免 initialized 变化触发的 viewBranch useEffect 重复加载导致刷新弹窗闪现
+          // 提交已随 bootstrap 一起返回，记录已加载分支，
+          // 避免 initialized 变化触发的 viewBranch useEffect 重复加载
           loadedViewBranchRef.current = branch;
-          await loadCommits(branch, true, false);
-          console.log(`[${timestamp}] [init] 首屏提交记录加载完成`);
+          const initialCommits = Array.isArray(data.commits) ? data.commits : [];
+          setCommits(initialCommits);
+          setSkipCount(initialCommits.length);
+          setHasMoreCommits(initialCommits.length >= 50);
+          if (data.commitsError) {
+            message.error('加载提交历史失败: ' + data.commitsError);
+          }
         }
 
-        setInitialized(true);
-        console.log(`[${timestamp}] [init] 初始化标志已设置`);
+        console.log(`[${timestamp}] [useEffect init] 首屏数据加载完成`);
       } catch (error) {
-        console.error(`[${timestamp}] [init] 初始化失败:`, error);
+        console.error(`[${timestamp}] [useEffect init] 初始化失败:`, error);
+        message.error('项目初始化失败: ' + (error.message || error));
+        // 兜底：至少保证设置可用，操作面板不至于缺配置
+        try {
+          const stored = await window.electronAPI.settings.get();
+          setSettings(stored || {});
+        } catch {
+          // 忽略：使用空设置
+        }
+      } finally {
+        setInitialLoading(false);
+        setInitialized(true);
       }
-    };
-    init();
-    // 初始化只在挂载时执行一次：loadCommits 内部读取 skipCount（响应式 state），
-    // ESLint 因此要求把它加入依赖，但加进去会导致 skipCount 变化时重复执行整套初始化。
-    // 处理方式与下方 viewBranch effect 一致，显式忽略该规则。
+    })();
+    // 初始化只在挂载时执行一次：StrictMode 双调用由 initStartedRef 拦截
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -508,33 +583,62 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
 
   // 虚拟化列表滚动处理已集成在 List 组件中，无需额外滚动监听器
 
-  const loadSettings = async () => {
-    try {
-      const settings = await window.electronAPI.settings.get();
-      setSettings(settings);
-    } catch (error) {
-      console.error('加载设置失败:', error);
-    }
-  };
-
   const loadBranches = async () => {
     const timestamp = new Date().toISOString();
     console.log(`[${timestamp}] [loadBranches] 开始加载分支列表`);
-    
+
     try {
-      console.log(`[${timestamp}] [loadBranches] 调用 API 获取分支...`);
-      const branches = await window.electronAPI.git.getBranches();
-      
-      console.log(`[${timestamp}] [loadBranches] 获取到 ${branches?.length || 0} 个分支`);
-      console.log(`[${timestamp}] [loadBranches] 分支列表:`, branches?.slice(0, 5), branches?.length > 5 ? '...' : '');
-      
-      setBranches(branches);
-      console.log(`[${timestamp}] [loadBranches] 分支列表已设置到状态`);
+      const list = await window.electronAPI.git.getBranches();
+      branchesRef.current = Array.isArray(list) ? list : [];
+      setBranches(branchesRef.current);
+      console.log(`[${timestamp}] [loadBranches] 获取到 ${branchesRef.current.length} 个分支`);
     } catch (error) {
       console.error(`[${timestamp}] [loadBranches] 加载分支失败:`, error);
       message.error('加载分支失败: ' + error.message);
     }
   };
+
+  // 分支列表懒加载：首屏不请求，打开分支切换弹窗 / 使用「指定分支合并」时再取
+  const ensureBranches = useCallback(async () => {
+    if (branchesRef.current.length > 0) return branchesRef.current;
+    if (!branchesRequestRef.current) {
+      // 弹窗里的「正在加载分支列表…」状态
+      setBranchesLoading(true);
+      branchesRequestRef.current = window.electronAPI.git.getBranches()
+        .then((list) => {
+          branchesRef.current = Array.isArray(list) ? list : [];
+          setBranches(branchesRef.current);
+          return branchesRef.current;
+        })
+        .catch((error) => {
+          console.error('[ensureBranches] 加载分支失败:', error);
+          message.error('加载分支失败: ' + error.message);
+          return branchesRef.current;
+        })
+        .finally(() => {
+          branchesRequestRef.current = null;
+          setBranchesLoading(false);
+        });
+    }
+    return branchesRequestRef.current;
+  }, []);
+
+  // 打开分支切换弹窗：立即弹出（列表内显示加载中），分支列表在后台加载/预取
+  const openBranchSwitcher = () => {
+    setSelectedViewBranch(viewBranch);
+    setBranchSearchText('');
+    setBranchSwitcherVisible(true);
+    ensureBranches();
+  };
+
+  // 首屏完成后空闲时预取分支列表：第一次点「切换」通常无需等待
+  useEffect(() => {
+    if (!initialized) return undefined;
+    const timer = setTimeout(() => {
+      ensureBranches();
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [initialized, ensureBranches]);
 
   const loadCurrentBranch = async () => {
     const timestamp = new Date().toISOString();
@@ -551,22 +655,6 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
     } catch (error) {
       console.error(`[${timestamp}] [loadCurrentBranch] 获取当前分支失败:`, error);
       message.error('获取当前分支失败: ' + error.message);
-    }
-  };
-
-  const loadCurrentUser = async () => {
-    const timestamp = new Date().toISOString();
-    console.log(`[${timestamp}] [loadCurrentUser] 开始获取当前用户配置`);
-    
-    try {
-      console.log(`[${timestamp}] [loadCurrentUser] 调用 API 获取用户配置...`);
-      const user = await window.electronAPI.git.getUserConfig();
-      
-      console.log(`[${timestamp}] [loadCurrentUser] 用户名: ${user.name}, 邮箱: ${user.email}`);
-      setCurrentUser(user);
-      console.log(`[${timestamp}] [loadCurrentUser] 用户配置已设置到状态`);
-    } catch (error) {
-      console.error(`[${timestamp}] [loadCurrentUser] 获取用户配置失败:`, error);
     }
   };
 
@@ -637,6 +725,179 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
     }
   };
 
+  // ---------------- 合并提交（把选中的连续提交压缩成一条） ----------------
+
+  const closeSquashModal = useCallback(() => {
+    setSquashModal({
+      visible: false, count: 0, title: '', description: '', shas: [],
+      remotePushed: false, remote: '', remoteBranch: '', remoteRef: '',
+    });
+  }, []);
+
+  // 打开弹窗：默认标题取最早的一条选中提交，描述取其余选中提交的标题
+  const handleOpenSquashModal = useCallback(async () => {
+    if (selectedCommits.length < 2) {
+      message.warning('请至少选择两条提交');
+      return;
+    }
+    if (loading || conflictDetecting || changeDetecting || versionDetecting) {
+      message.warning('当前有任务正在执行，请等待完成后再合并提交');
+      return;
+    }
+    // 历史改写只对已 checkout 的分支生效
+    if (!viewBranch || viewBranch !== currentBranch) {
+      message.warning('合并提交会改写历史，请先切换到该分支（当前仅为查看）后再操作');
+      return;
+    }
+
+    const selectedSet = new Set(selectedCommits);
+    // 按列表展示顺序（新 → 旧）排列选中的提交
+    const ordered = filteredCommits.filter((commit) => selectedSet.has(commit.hash));
+    if (ordered.length !== selectedCommits.length) {
+      message.warning('选中的提交不在当前列表中，请重新选择');
+      return;
+    }
+
+    const headHash = commits[0]?.hash;
+    if (!headHash || ordered[0].hash !== headHash) {
+      message.warning('合并提交需要包含当前分支最新的提交（列表最上方），请重新选择');
+      return;
+    }
+
+    // 能在当前分页列表里定位时，先做一次连续性校验（其余情况由主进程校验）
+    const indexMap = new Map(commits.map((commit, index) => [commit.hash, index]));
+    const indices = ordered.map((commit) => indexMap.get(commit.hash));
+    if (indices.every((index) => index !== undefined)) {
+      const sorted = [...indices].sort((a, b) => a - b);
+      const contiguous = sorted.every((value, i) => i === 0 || value === sorted[i - 1] + 1);
+      if (!contiguous) {
+        message.warning('选中的提交不连续，请选择一段连续的提交后再合并');
+        return;
+      }
+    }
+
+    // 前置检测：选中的提交是否已经推送到远程仓库
+    let pushStatus = null;
+    try {
+      pushStatus = await window.electronAPI.git.getBranchPushStatus({
+        shas: ordered.map((commit) => commit.hash),
+      });
+    } catch (error) {
+      console.warn('[handleOpenSquashModal] 检测远程分支状态失败:', error.message);
+    }
+
+    if (pushStatus?.pushed) {
+      const proceed = await new Promise((resolve) => {
+        modal.confirm({
+          title: '当前分支已提交到远程仓库',
+          content: `选中的提交已经存在于 ${pushStatus.remoteRef}。合并提交会改写本地历史，成功后需要强制推送远程分支才能保持同步。是否继续？`,
+          okText: '继续合并',
+          cancelText: '取消',
+          onOk: () => resolve(true),
+          onCancel: () => resolve(false),
+        });
+      });
+      if (!proceed) return;
+    }
+
+    const earliest = ordered[ordered.length - 1];
+    // 描述里的其余提交按「时间从早到晚」排列（列表是新的在上，这里反转为旧的在前）
+    const others = ordered.slice(0, -1).reverse();
+    setSquashModal({
+      visible: true,
+      count: ordered.length,
+      title: earliest.message || '',
+      description: others.map((commit) => commit.message || '').filter(Boolean).join('\n'),
+      shas: ordered.map((commit) => commit.hash),
+      remotePushed: Boolean(pushStatus?.pushed),
+      remote: pushStatus?.remote || '',
+      remoteBranch: pushStatus?.remoteBranch || '',
+      remoteRef: pushStatus?.remoteRef || '',
+    });
+  }, [
+    selectedCommits, filteredCommits, commits, viewBranch, currentBranch,
+    loading, conflictDetecting, changeDetecting, versionDetecting,
+  ]);
+
+  const handleConfirmSquash = useCallback(async () => {
+    const title = squashModal.title.trim();
+    if (!title) {
+      message.warning('请填写提交信息');
+      return;
+    }
+
+    setSquashing(true);
+    try {
+      const result = await window.electronAPI.git.squashCommits({
+        branch: viewBranch,
+        shas: squashModal.shas,
+        title,
+        description: squashModal.description.trim(),
+      });
+
+      if (!result?.success) {
+        message.error('合并提交失败: ' + (result?.error || '未知错误'));
+        return;
+      }
+
+      message.success(`已压缩为一条提交（${(result.newHead || '').slice(0, 8)}）`);
+      const needForcePush = Boolean(squashModal.remotePushed);
+      closeSquashModal();
+      setSelectedCommits([]);
+      // 历史已改写：清空搜索/全量缓存，重读当前分支与提交列表
+      setSearchText('');
+      setShowMyCommits(false);
+      setAllCommits([]);
+      allCommitsLoadedRef.current = false;
+      await loadCurrentBranch();
+      await loadCommits(viewBranch, true, false);
+
+      // 远程已有这段提交：询问是否强制推送，保持远程与本地一致
+      if (needForcePush) {
+        setForcePushModal({
+          visible: true,
+          input: '',
+          remoteRef: squashModal.remoteRef,
+          loading: false,
+        });
+      }
+    } catch (error) {
+      message.error('合并提交失败: ' + error.message);
+    } finally {
+      setSquashing(false);
+    }
+    // loadCurrentBranch / loadCommits 每次渲染都会重建，这里只在确认动作里调用，
+    // 不把它们放进依赖，避免 useCallback 每轮都变化
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [squashModal, viewBranch, closeSquashModal]);
+
+  // ---------------- 强制推送远程分支 ----------------
+
+  const closeForcePushModal = useCallback(() => {
+    setForcePushModal({ visible: false, input: '', remoteRef: '', loading: false });
+  }, []);
+
+  const handleConfirmForcePush = useCallback(async () => {
+    if (forcePushModal.input.trim() !== '确认') {
+      message.warning('请输入「确认」后再推送');
+      return;
+    }
+    setForcePushModal((prev) => ({ ...prev, loading: true }));
+    try {
+      const result = await window.electronAPI.git.forcePushBranch({ branch: viewBranch });
+      if (!result?.success) {
+        message.error('强制推送失败: ' + (result?.error || '未知错误'));
+        setForcePushModal((prev) => ({ ...prev, loading: false }));
+        return;
+      }
+      message.success(`已强制推送 ${result.remoteRef || forcePushModal.remoteRef}`);
+      closeForcePushModal();
+    } catch (error) {
+      message.error('强制推送失败: ' + error.message);
+      setForcePushModal((prev) => ({ ...prev, loading: false }));
+    }
+  }, [forcePushModal, viewBranch, closeForcePushModal]);
+
   // 搜索防抖：统一处理防抖 + IPC 调用，用户暂停输入 300ms 后才触发
   useEffect(() => {
     if (searchHasLoadedRef.current) {
@@ -663,7 +924,10 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
   }, [searchText, viewBranch]);
 
   // 重新进入已打开页签（App 递增 refreshToken）、或从其他软件切回本应用时，
-  // 重读仓库最新状态：本地分支列表 + 当前分支 + 以仓库真实当前分支为准的最新本地提交。
+  // 重读仓库最新状态：当前分支 + 当前正在查看的分支的最新本地提交。
+  // 一次 bootstrap 聚合请求完成；分支列表只在之前已经加载过时才一起刷新。
+  // 注意：用户手动切换过查看分支后，刷新只更新该分支的提交，不会把视图切回仓库当前分支
+  // （只有点击「回到当前分支」才会跟随仓库当前分支）。
   // 静默刷新（不弹加载弹窗，本地读取很快），且不 fetch、不触碰工作区
   const refreshActiveState = async () => {
     // 刷新进行中，或正有操作在执行（遴选 / 创建合并分支 / 冲突、变更、版本检测）时跳过：
@@ -672,23 +936,62 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
     if (isRefreshingRef.current || loading || conflictDetecting || changeDetecting || versionDetecting) return;
     isRefreshingRef.current = true;
     try {
-      await loadBranches();
+      const viewedBranch = viewBranchRef.current;
+      const data = await window.electronAPI.git.bootstrap({
+        includeBranches: branchesRef.current.length > 0,
+        // 正在查看其它分支时，让主进程直接返回该分支的提交，避免视图被切回当前分支
+        branch: viewedBranch || undefined,
+      });
+      if (!data) return;
 
-      const branch = await loadCurrentBranch();
-      if (!branch) return;
-
-      // 仓库当前分支已变化（如在终端 / IDE 中切换过分支）时，跟随真实当前分支
-      if (branch !== viewBranchRef.current) {
-        loadedViewBranchRef.current = branch; // 提交已在本函数内加载，阻止 viewBranch effect 重复加载
-        setViewBranch(branch);
-        setSelectedCommits([]);
+      if (data.settings) setSettings(data.settings);
+      if (data.user) setCurrentUser(data.user);
+      if (Array.isArray(data.branches)) {
+        branchesRef.current = data.branches;
+        setBranches(data.branches);
       }
+
+      // 仓库真实当前分支（用于「回到当前分支」按钮与操作逻辑）
+      const repoBranch = data.currentBranch || '';
+      setCurrentBranch(repoBranch);
+
+      const commits = Array.isArray(data.commits) ? data.commits : [];
+      const commitsBranch = data.commitsBranch || '';
 
       setSearchText('');
       setShowMyCommits(false);
       setAllCommits([]);
       allCommitsLoadedRef.current = false;
-      await loadCommits(branch, true, false);
+
+      if (!viewedBranch) {
+        // 还没有选择过查看分支（首屏）：跟随仓库当前分支
+        if (!repoBranch) return;
+        loadedViewBranchRef.current = repoBranch;
+        setViewBranch(repoBranch);
+        setSelectedCommits([]);
+        setCommits(commits);
+        setSkipCount(commits.length);
+        setHasMoreCommits(commits.length >= 50);
+        return;
+      }
+
+      // 保持用户切换后的查看分支，阻止 viewBranch effect 重复加载
+      loadedViewBranchRef.current = viewedBranch;
+
+      if (commitsBranch === viewedBranch) {
+        // 主进程按指定分支返回了提交（正常路径）
+        setCommits(commits);
+        setSkipCount(commits.length);
+        setHasMoreCommits(commits.length >= 50);
+        if (data.commitsError) {
+          console.warn('[refreshActiveState] 刷新提交记录失败:', data.commitsError);
+        }
+        return;
+      }
+
+      // 兜底：主进程未按查看分支返回提交（例如旧版主进程忽略了 branch 参数），
+      // 显式按查看分支重新读取，避免列表内容变成仓库当前分支的提交
+      await loadCommits(viewedBranch, true, false);
     } catch (e) {
       console.error('[refreshActiveState] 重新读取仓库状态失败:', e);
     } finally {
@@ -721,8 +1024,13 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
         console.warn('[handleRefreshRemote] fetch 失败:', e.message);
         message.warning('远程同步失败: ' + e.message);
       }
-      await loadBranches();
-      await loadCommits(viewBranch, true, false);
+      // 分支列表与当前查看分支的提交并发刷新
+      const [list] = await Promise.all([
+        window.electronAPI.git.getBranches(),
+        loadCommits(viewBranch, true, false),
+      ]);
+      branchesRef.current = Array.isArray(list) ? list : [];
+      setBranches(branchesRef.current);
     } catch (e) {
       console.error('[handleRefreshRemote] 刷新远程提交记录失败:', e);
     } finally {
@@ -762,6 +1070,8 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
     aiBranchResultRef,
     // 用户点了「取消全部」后，并行 worker 不再启动新的分支
     aiCancelRef,
+    // 任务结束时上报状态灯结果（成功 / 失败）
+    onTaskResult: reportTaskResult,
   });
 
   // 跨仓库功能占位：逻辑待补
@@ -781,7 +1091,7 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
     setLoading,
     setMergeProgress,
     setMergeResultModal,
-    setSettingsVisible,
+    openSettings: onOpenSettings,
     setConflictModal,
     handleAutoMergeLanguageFiles,
     conflictResolveRef,
@@ -798,6 +1108,8 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
     setAiBranchResult,
     aiBranchResultRef,
     aiCancelRef,
+    // 任务结束时上报状态灯结果（成功 / 失败）
+    onTaskResult: reportTaskResult,
   });
 
   // 普通创建合并分支：不再弹窗填写 version.json
@@ -823,6 +1135,7 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
     setVersionDetecting,
     setVersionDetectProgress,
     setVersionDetectResultModal,
+    onTaskResult: reportTaskResult,
   });
 
   const isDetectConflictDisabled = selectedCommits.length === 0 || selectedTargetBranches.length === 0 || conflictDetecting;
@@ -832,14 +1145,6 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
     return new Set(selectedCommits);
   }, [selectedCommits]);
 
-  if (!initialized) {
-    return (
-      <div className="loading-container">
-        <Spin size="large" tip="正在加载..." />
-      </div>
-    );
-  }
-
   return (
     <Layout className="main-workspace">
       <Header className="workspace-header">
@@ -848,13 +1153,9 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
           <Tag
             color="blue"
             style={{ cursor: 'pointer' }}
-            onClick={() => {
-              setSelectedViewBranch(viewBranch);
-              setBranchSearchText('');
-              setBranchSwitcherVisible(true);
-            }}
+            onClick={openBranchSwitcher}
           >
-            <BranchesOutlined /> {viewBranch}
+            <BranchesOutlined /> {viewBranch || (initialLoading ? '加载中…' : '未知分支')}
           </Tag>
           {viewBranch !== currentBranch && (
             <Button
@@ -873,11 +1174,7 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
           <Button
             size="small"
             icon={<BranchesOutlined />}
-            onClick={() => {
-              setSelectedViewBranch(viewBranch);
-              setBranchSearchText('');
-              setBranchSwitcherVisible(true);
-            }}
+            onClick={openBranchSwitcher}
           >
             切换
           </Button>
@@ -898,7 +1195,7 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
           setSearchText={setSearchText}
           showMyCommits={showMyCommits}
           setShowMyCommits={setShowMyCommits}
-          loading={refreshing}
+          loading={refreshing || initialLoading}
           loadingMore={loadingMore}
           hasMoreCommits={hasMoreCommits}
           filteredCommits={filteredCommits}
@@ -908,6 +1205,7 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
           loadMoreCommits={loadMoreCommits}
           commitsListRef={commitsListRef}
           onClearSelection={handleClearSelection}
+          onSquashCommits={handleOpenSquashModal}
         />
 
         <OperationPanel
@@ -918,6 +1216,7 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
           customBranchInputs={customBranchInputs}
           setCustomBranchInputs={setCustomBranchInputs}
           branches={branches}
+          onRequireBranches={ensureBranches}
           settings={settings}
           loading={loading}
           handleCherryPickAndPush={handleCherryPickAndPush}
@@ -934,32 +1233,6 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
           handleCrossRepoPlaceholder={handleCrossRepoPlaceholder}
         />
       </Content>
-
-      {/* 设置抽屉 */}
-      <Drawer
-        title="应用设置"
-        placement="right"
-        width={600}
-        open={settingsVisible}
-        onClose={() => setSettingsVisible(false)}
-        rootStyle={{ top: 80 }}
-      >
-        <SettingsForm
-          settings={settings}
-          onSave={async (newSettings) => {
-            try {
-              await window.electronAPI.settings.save(newSettings);
-              setSettings(newSettings);
-              message.success('设置已保存');
-              setSettingsVisible(false);
-            } catch (error) {
-              message.error('保存设置失败: ' + error.message);
-            }
-          }}
-          onThemeColorChange={onThemeColorChange}
-          onSettingsChange={setSettings}
-        />
-      </Drawer>
 
       {/* 仓库管理抽屉 */}
       <Drawer
@@ -1018,6 +1291,7 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
         branchSearchText={branchSearchText}
         setBranchSearchText={setBranchSearchText}
         branches={branches}
+        branchesLoading={branchesLoading}
         selectedViewBranch={selectedViewBranch}
         setSelectedViewBranch={setSelectedViewBranch}
         setViewBranch={setViewBranch}
@@ -1026,6 +1300,30 @@ const MainWorkspace = ({ project, refreshToken, onThemeColorChange }) => {
         setShowMyCommits={setShowMyCommits}
         currentBranch={currentBranch}
         originalBranch={originalBranch}
+      />
+
+      {/* 合并提交（压缩选中提交）Modal */}
+      <SquashCommitsModal
+        open={squashModal.visible}
+        count={squashModal.count}
+        title={squashModal.title}
+        description={squashModal.description}
+        loading={squashing}
+        onChangeTitle={(value) => setSquashModal((prev) => ({ ...prev, title: value }))}
+        onChangeDescription={(value) => setSquashModal((prev) => ({ ...prev, description: value }))}
+        onOk={handleConfirmSquash}
+        onCancel={closeSquashModal}
+      />
+
+      {/* 强制推送远程分支（合并提交成功后询问） */}
+      <ForcePushModal
+        open={forcePushModal.visible}
+        remoteRef={forcePushModal.remoteRef}
+        input={forcePushModal.input}
+        loading={forcePushModal.loading}
+        onChangeInput={(value) => setForcePushModal((prev) => ({ ...prev, input: value }))}
+        onOk={handleConfirmForcePush}
+        onCancel={closeForcePushModal}
       />
     </Layout>
   );

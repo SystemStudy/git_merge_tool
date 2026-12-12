@@ -115,9 +115,14 @@ git-merge-assistant/
 │   └── index.html         # HTML 模板
 ├── src/
 │   ├── components/        # React 组件
-│   │   ├── WelcomePage.js # 欢迎页面（项目选择）
-│   │   └── MainWorkspace.js # 主工作区
-│   ├── App.js             # 应用入口
+│   │   ├── AppSidebar.jsx      # 左侧边栏（选择目录 / 额外功能 / 工作区 / 设置）
+│   │   ├── WorkspaceTree.jsx   # 工作区文件夹树（拖放归属、状态灯）
+│   │   ├── TaskStatusLight.jsx # 任务状态灯（执行中 / 完成 / 异常）
+│   │   ├── BatchMergeRequestsView.jsx # 合并请求批量通过（画布视图）
+│   │   └── MainWorkspace.js    # 项目工作区（画布内容）
+│   ├── hooks/             # 业务逻辑 hooks
+│   ├── utils/             # 工具函数
+│   ├── App.js             # 应用入口（侧边栏 + 画布布局）
 │   ├── index.js           # 渲染进程入口
 │   └── index.css          # 全局样式
 ├── package.json           # 项目配置

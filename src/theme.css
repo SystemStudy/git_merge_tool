@@ -1,0 +1,72 @@
+/**
+ * 主题 CSS 变量。
+ *
+ * 运行时由 App.js 按选中的主题把 variables 写到 <html> 的内联样式上，
+ * 这里的 :root 只提供默认值（玻璃拟态），用于主题数据读取完成前的首帧兜底。
+ *
+ * 约定：
+ * - --app-* 变量由 src/themes.js 定义，自定义样式统一走这些变量；
+ * - antd 组件颜色由 ConfigProvider token 控制，不在这里覆盖。
+ */
+:root {
+  --app-font: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', sans-serif;
+  /* 界面基础字号（应用设置 → 字体大小，单位 px），自定义样式按它换算其它字号 */
+  --app-font-size: 14px;
+  --app-bg: #eef1ff;
+  --app-bg-image: radial-gradient(circle at 12% 18%, rgba(229, 225, 255, 0.95), transparent 46%),
+    radial-gradient(circle at 86% 10%, rgba(255, 155, 139, 0.5), transparent 42%),
+    radial-gradient(circle at 72% 88%, rgba(102, 227, 205, 0.42), transparent 46%),
+    linear-gradient(135deg, #eef1ff 0%, #f7f6ff 55%, #ecfaf7 100%);
+  --app-text: #242143;
+  --app-text-secondary: rgba(36, 33, 67, 0.66);
+  --app-text-tertiary: rgba(36, 33, 67, 0.42);
+  --app-on-page: #242143;
+  --app-on-page-muted: rgba(36, 33, 67, 0.66);
+  --app-surface: rgba(255, 255, 255, 0.58);
+  /* 组件之间的分割色：与画布底色接近，用于替代留白（侧栏、功能面板等） */
+  --app-section-bg: rgba(255, 255, 255, 0.4);
+  --app-surface-solid: #ffffff;
+  --app-surface-hover: rgba(255, 255, 255, 0.82);
+  --app-card-bg: rgba(255, 255, 255, 0.55);
+  --app-card-border: rgba(255, 255, 255, 0.85);
+  --app-card-hover-bg: rgba(255, 255, 255, 0.85);
+  --app-hover-bg: rgba(255, 255, 255, 0.55);
+  --app-active-bg: rgba(229, 225, 255, 0.75);
+  --app-border: rgba(107, 121, 255, 0.18);
+  --app-border-strong: rgba(107, 121, 255, 0.42);
+  --app-border-width: 1px;
+  --app-shadow: 0 20px 55px rgba(71, 54, 120, 0.16);
+  --app-shadow-sm: 0 8px 22px rgba(71, 54, 120, 0.12);
+  --app-radius: 20px;
+  --app-radius-sm: 12px;
+  --app-accent: #6b79ff;
+  --app-accent-soft: rgba(107, 121, 255, 0.14);
+  --app-panel-blur: 18px;
+  --app-titlebar-bg: rgba(255, 255, 255, 0.66);
+  --app-tabbar-bg: rgba(255, 255, 255, 0.5);
+  --app-close-hover-bg: rgba(36, 33, 67, 0.12);
+  --app-scroll-track: rgba(255, 255, 255, 0.3);
+  --app-scroll-thumb: rgba(107, 121, 255, 0.28);
+  --app-scroll-thumb-hover: rgba(107, 121, 255, 0.45);
+  --app-code-bg: rgba(107, 121, 255, 0.1);
+}
+
+/* 主题切换时只过渡颜色类属性，避免背景图变化产生闪烁 */
+.app-layout,
+.custom-titlebar,
+.app-sidebar,
+.app-main,
+.workspace-header,
+.commits-section,
+.operations-panel {
+  transition: background-color 0.25s ease, border-color 0.25s ease, color 0.25s ease,
+    box-shadow 0.25s ease;
+}
+
+/* 深色主题下输入类组件的光标与占位文字保持可读 */
+[data-theme='terminal'] input::placeholder,
+[data-theme='pixel'] input::placeholder,
+[data-theme='aurora'] input::placeholder {
+  color: var(--app-text-tertiary);
+}

@@ -12,14 +12,26 @@ body {
 }
 
 body {
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  font-family: var(--app-font);
+  /* 基础字号来自应用设置（--app-font-size），没有显式字号的文本都跟随它 */
+  font-size: var(--app-font-size);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  background-color: #f8f9fc;
+  background-color: var(--app-bg);
+  background-image: var(--app-bg-image);
+  background-attachment: fixed;
 }
 
 #root {
   height: 100vh;
+}
+
+/* 原生表单控件默认使用浏览器 UA 字体，统一改为继承应用字体设置 */
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
 }
 
 /* 滚动条样式 */
@@ -29,22 +41,22 @@ body {
 }
 
 ::-webkit-scrollbar-track {
-  background: #f1f1f1;
+  background: var(--app-scroll-track);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #c1c1c1;
+  background: var(--app-scroll-thumb);
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #a8a8a8;
+  background: var(--app-scroll-thumb-hover);
 }
 
-/* 项目卡片和操作区域的过渡动画 */
-.project-card,
+/* 操作区域与列表项的过渡动画 */
 .operations-panel,
-.commit-item {
+.commit-item,
+.workspace-row {
   transition-property: background-color, border-color, box-shadow, color, transform;
   transition-duration: 0.2s;
   transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);

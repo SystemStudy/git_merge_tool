@@ -1,5 +1,8 @@
 import React from 'react';
-import { Modal, Button, Input, Select, Tag, Divider, Alert, Checkbox, message } from 'antd';
+import { Button, Input, Select, Tag, Divider, Alert, Checkbox } from 'antd';
+
+import { message, modal } from './feedback';
+
 import { CodeOutlined, BranchesOutlined, FileTextOutlined } from '@ant-design/icons';
 
 // 生成随机分支名后缀（a-z, 0-9）
@@ -56,7 +59,7 @@ export const sortCommitsByListOrderDesc = (hashes, commitList) => {
 // 跳过/终止对话框（cherry-pick 失败时使用）
 export const showSkipAbortDialog = async (title, content) => {
   return await new Promise((resolve) => {
-    Modal.confirm({
+    modal.confirm({
       title: title || 'Cherry-pick 失败',
       content: content || <div><p>请选择操作：</p></div>,
       okText: '跳过此分支',
@@ -80,7 +83,7 @@ export const showPullChoiceDialog = async (branch, aheadCount, behindCount) => {
       resolve(val);
       instance?.destroy();
     };
-    instance = Modal.confirm({
+    instance = modal.confirm({
       title: `拉取远程更新：${branch}`,
       content: (
         <div>
@@ -148,7 +151,7 @@ export const showMergeBranchConflictDialog = async (branchName, conflictInfo) =>
       resolve({ action, applyToAll: remember });
     };
 
-    const { destroy } = Modal.confirm({
+    const { destroy } = modal.confirm({
       title: '远程分支冲突',
       width: 750,
       bodyStyle: { padding: '20px 24px', minHeight: 100 },
@@ -218,7 +221,7 @@ export const showAuthorEmailDialog = async (invalidCommits, defaultEmail = '') =
   return await new Promise((resolve) => {
     let inputValue = defaultEmail;
 
-    const { destroy } = Modal.confirm({
+    const { destroy } = modal.confirm({
       title: '检测到不合规的提交作者邮箱',
       width: 700,
       bodyStyle: { padding: '20px 24px' },
@@ -298,7 +301,7 @@ export const ensureAuthorEmailCompliance = async ({ commits, settings, setSettin
   // 与配置默认值不一致时，询问是否保存为默认值
   if (replacementEmail !== savedDefault) {
     const shouldSave = await new Promise((resolve) => {
-      Modal.confirm({
+      modal.confirm({
         title: '保存默认替换邮箱',
         content: `是否将 ${replacementEmail} 保存为默认替换邮箱？下次校验时将作为输入框默认值。`,
         okText: '保存',
@@ -371,7 +374,7 @@ export const promptConflictStrategy = ({ conflictBranches, cleanBranches, aiTool
     const hasTools = aiTools.length > 0;
     const selectedTool = () => aiTools.find((tool) => tool.id === selectedToolId) || null;
 
-    const { destroy } = Modal.confirm({
+    const { destroy } = modal.confirm({
       title: '以下目标分支遴选时存在冲突',
       width: 600,
       styles: { body: { padding: '20px 24px' } },
@@ -472,7 +475,7 @@ export const stashUncommittedChangesIfNeeded = async (stashMessage) => {
   if (files.length > 0) {
     console.error('[stashUncommittedChangesIfNeeded] 仓库存在未解决的合并冲突，中止操作。冲突文件:', files);
     await new Promise((resolve) => {
-      Modal.error({
+      modal.error({
         title: '无法继续：仓库存在未解决的合并冲突',
         width: 640,
         styles: { body: { padding: '20px 24px' } },
@@ -549,7 +552,7 @@ export const promptRemoteSelectForBranch = ({ branch, candidates }) => {
     const options = (candidates || []).map((name) => ({ label: name, value: name }));
     let selectedRemote = options[0]?.value || '';
 
-    const { destroy } = Modal.confirm({
+    const { destroy } = modal.confirm({
       title: '请选择目标分支所属的远程仓库',
       width: 480,
       styles: { body: { padding: '20px 24px' } },

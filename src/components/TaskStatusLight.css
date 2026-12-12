@@ -1,0 +1,57 @@
+.task-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.task-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+/* 执行中：黄色呼吸灯 */
+.task-status-dot-running {
+  background: #faad14;
+  box-shadow: 0 0 0 3px rgba(250, 173, 20, 0.18);
+  animation: task-status-blink 1.1s ease-in-out infinite;
+}
+
+/* 完成：绿色常亮 */
+.task-status-dot-success {
+  background: #52c41a;
+  box-shadow: 0 0 0 3px rgba(82, 196, 26, 0.16);
+}
+
+/* 异常：红色常亮 */
+.task-status-dot-error {
+  background: #ff4d4f;
+  box-shadow: 0 0 0 3px rgba(255, 77, 79, 0.16);
+}
+
+.task-status-label {
+  font-size: calc(var(--app-font-size) - 2px);
+  color: var(--app-text-secondary);
+  white-space: nowrap;
+}
+
+@keyframes task-status-blink {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.78);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .task-status-dot-running {
+    animation: none;
+  }
+}

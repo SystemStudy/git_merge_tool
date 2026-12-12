@@ -180,7 +180,129 @@ async function resolvePushTarget(git, branch) {
   };
 }
 
-module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath, getGitAt }) {
+// 提交日志格式：正文（%b）没有任何使用方，不再读取，减少 git 输出与 IPC 载荷
+const COMMIT_FORMAT = '%H%n%an%n%ae%n%ad%n%s%n---END---';
+
+/** 解析 readCommits 使用的 git log 输出 */
+function parseCommitLog(raw) {
+  return String(raw || '')
+    .trim()
+    .split('---END---\n')
+    .filter((chunk) => chunk.trim())
+    .map((chunk) => {
+      const parts = chunk.split('\n');
+      return {
+        hash: parts[0],
+        author_name: parts[1],
+        author_email: parts[2] || '',
+        date: parts[3],
+        message: parts[4],
+      };
+    })
+    .filter((commit) => commit.hash && commit.message);
+}
+
+/**
+ * 读取某个分支的提交记录。
+ * 不再先调用 branchLocal 判断分支类型（那会多启动一个 git 进程）；
+ * 本地不存在该分支时 git log 会失败，此时再回退到 origin/<branch>。
+ */
+async function readCommits(git, branch, limit = 50, skip = 0) {
+  const args = ['log', '-n', String(limit), '--no-merges', `--format=${COMMIT_FORMAT}`];
+  if (skip > 0) args.push('--skip', String(skip));
+  args.push(branch);
+
+  try {
+    return parseCommitLog(await git.raw(args));
+  } catch (error) {
+    if (!branch.startsWith('origin/') && !branch.startsWith('refs/')) {
+      try {
+        return parseCommitLog(await git.raw([...args.slice(0, -1), `origin/${branch}`]));
+      } catch {
+        // 远程也没有该分支，抛出原始错误
+      }
+    }
+    throw error;
+  }
+}
+
+/** 分支列表（本地 + 远程，origin 前缀已归一化）与当前分支（来自同一次 git branch -a） */
+async function readBranches(git) {
+  const summary = await git.branch(['-a']);
+  const branches = summary.all
+    .map((branch) => branch.replace('remotes/origin/', ''))
+    .filter((branch, index, all) => all.indexOf(branch) === index);
+  return { branches, current: summary.current || '' };
+}
+
+/**
+ * 当前分支名。
+ * 之前用 git status（会扫描整个工作区，大仓库里很慢），这里改用 rev-parse，
+ * 分离 HEAD 或空仓库时回退到 symbolic-ref，两者都拿不到时返回空串。
+ */
+async function readCurrentBranch(git) {
+  try {
+    const name = (await git.raw(['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
+    if (name && name !== 'HEAD') return name;
+    if (name === 'HEAD') return '';
+  } catch {
+    // 空仓库等场景：继续尝试 symbolic-ref
+  }
+  try {
+    return (await git.raw(['symbolic-ref', '--short', 'HEAD'])).trim();
+  } catch {
+    return '';
+  }
+}
+
+/** 读取 git 用户配置：一次 git config 取回 name + email（原先要启动两次进程） */
+async function readUserConfig(git) {
+  try {
+    const raw = await git.raw(['config', '--get-regexp', '^user\\.(name|email)$']);
+    const name = /^user\.name\s+(.*)$/m.exec(raw)?.[1] || '';
+    const email = /^user\.email\s+(.*)$/m.exec(raw)?.[1] || '';
+    return { name: name.trim(), email: email.trim() };
+  } catch {
+    // 未配置 user.name / user.email 时 git config 返回非 0
+    return { name: '', email: '' };
+  }
+}
+
+/**
+ * 解析当前分支对应的远程跟踪引用：优先 upstream，其次任意 remote 下的同名分支。
+ * 返回 { branch, remoteRef, remote, remoteBranch }，没有远程对应时各字段为空串。
+ */
+async function resolveBranchRemote(git) {
+  const branch = await readCurrentBranch(git);
+  if (!branch) return { branch: '', remoteRef: '', remote: '', remoteBranch: '' };
+
+  let remoteRef = '';
+  try {
+    remoteRef = (await git.raw(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])).trim();
+  } catch {
+    remoteRef = '';
+  }
+  if (!remoteRef) {
+    try {
+      const out = (await git.raw(['for-each-ref', '--format=%(refname:short)', `refs/remotes/*/${branch}`])).trim();
+      remoteRef = out.split('\n').map((line) => line.trim()).filter(Boolean)[0] || '';
+    } catch {
+      remoteRef = '';
+    }
+  }
+  if (!remoteRef) return { branch, remoteRef: '', remote: '', remoteBranch: '' };
+
+  const slash = remoteRef.indexOf('/');
+  if (slash <= 0) return { branch, remoteRef, remote: 'origin', remoteBranch: remoteRef };
+  return {
+    branch,
+    remoteRef,
+    remote: remoteRef.slice(0, slash),
+    remoteBranch: remoteRef.slice(slash + 1),
+  };
+}
+
+module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath, getGitAt, getSettings }) {
   // cwd 为空时走主仓库实例；传入临时工作区路径时走该工作区的独立实例。
   // 只对并行遴选需要的 handler 开放 cwd，其余仍固定操作主仓库。
   const gitAt = (cwd) => (cwd && getGitAt ? getGitAt(cwd) : getGit());
@@ -194,12 +316,9 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath,
     }
 
     try {
-      const git = getGit();
-      const branches = await git.branch(['-a']);
-      const cleanedBranches = branches.all.map(b => b.replace('remotes/origin/', '')).filter((v, i, a) => a.indexOf(v) === i);
-      console.debug(`[${timestamp}] [git-get-branches] 获取到 ${cleanedBranches.length} 个分支`);
-      console.debug(`[${timestamp}] [git-get-branches] 当前分支: ${branches.current}`);
-      return cleanedBranches;
+      const { branches } = await readBranches(getGit());
+      console.debug(`[${timestamp}] [git-get-branches] 获取到 ${branches.length} 个分支`);
+      return branches;
     } catch (error) {
       console.error(`[${timestamp}] [git-get-branches] 错误: ${error.message}`);
       throw error;
@@ -216,10 +335,9 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath,
     }
 
     try {
-      const git = getGit();
-      const status = await git.status();
-      console.debug(`[${timestamp}] [git-get-current-branch] 当前分支: ${status.current}`);
-      return status.current;
+      const branch = await readCurrentBranch(getGit());
+      console.debug(`[${timestamp}] [git-get-current-branch] 当前分支: ${branch}`);
+      return branch;
     } catch (error) {
       console.error(`[${timestamp}] [git-get-current-branch] 错误: ${error.message}`);
       throw error;
@@ -236,23 +354,81 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath,
     }
 
     try {
-      const git = getGit();
-      const nameResult = await git.getConfig('user.name');
-      const emailResult = await git.getConfig('user.email');
-
-      // getConfig 返回的是对象，需要提取 value 属性
-      const name = nameResult?.value || '';
-      const email = emailResult?.value || '';
-
-      console.debug(`[${timestamp}] [git-get-user-config] 用户名: ${name}, 邮箱: ${email}`);
-
-      return {
-        name: name,
-        email: email
-      };
+      const user = await readUserConfig(getGit());
+      console.debug(`[${timestamp}] [git-get-user-config] 用户名: ${user.name}, 邮箱: ${user.email}`);
+      return user;
     } catch (error) {
       console.error(`[${timestamp}] [git-get-user-config] 错误: ${error.message}`);
       return { name: '', email: '' };
+    }
+  });
+
+  /**
+   * 首屏聚合接口：一次 IPC 返回项目工作区首屏需要的全部数据。
+   *
+   * 主进程内部并发执行相互独立的 git 命令（分支 / 用户配置 / 当前分支），
+   * 再读取提交列表，替代渲染进程原先 4~5 次串行 IPC 请求。
+   * options.includeBranches=false 时不取分支列表（首屏用不到，按需懒加载）。
+   * options.branch 指定要读取提交的分支：用户手动切换过查看分支时传入，
+   * 保证刷新后仍停留在该分支（仓库真实当前分支始终通过 currentBranch 返回）。
+   */
+  ipcMain.handle('git-bootstrap', async (event, options = {}) => {
+    const timestamp = formatTimestamp();
+    const includeBranches = Boolean(options?.includeBranches);
+    const requestedBranch = typeof options?.branch === 'string' ? options.branch.trim() : '';
+    console.debug(
+      `[${timestamp}] [git-bootstrap] 开始加载数据, includeBranches=${includeBranches}, branch=${requestedBranch || '(当前分支)'}`
+    );
+
+    if (!getGit()) {
+      console.error(`[${timestamp}] [git-bootstrap] 错误: 未打开项目`);
+      throw new Error('未打开项目');
+    }
+
+    try {
+      const git = getGit();
+      const startedAt = Date.now();
+
+      // 第一批：互不依赖的分支 / 配置 / 当前分支并发执行
+      const [branchInfo, user, currentBranch] = await Promise.all([
+        includeBranches ? readBranches(git) : Promise.resolve(null),
+        readUserConfig(git),
+        includeBranches ? Promise.resolve('') : readCurrentBranch(git),
+      ]);
+
+      const branch = (branchInfo && branchInfo.current) || currentBranch || '';
+      // 提交读取使用的分支：优先用户正在查看的分支
+      const commitsBranch = requestedBranch || branch;
+
+      // 第二批：提交列表依赖分支
+      let commits = [];
+      let commitsError = '';
+      if (commitsBranch) {
+        try {
+          commits = await readCommits(git, commitsBranch, 50, 0);
+        } catch (error) {
+          commitsError = error.message;
+          console.error(`[${timestamp}] [git-bootstrap] 读取提交失败: ${error.message}`);
+        }
+      }
+
+      console.debug(
+        `[${timestamp}] [git-bootstrap] 完成，用时 ${Date.now() - startedAt}ms，分支=${commitsBranch || '-'}，提交 ${commits.length} 条`
+      );
+
+      return {
+        success: true,
+        settings: typeof getSettings === 'function' ? getSettings() : {},
+        currentBranch: branch,
+        commitsBranch,
+        branches: branchInfo ? branchInfo.branches : null,
+        user,
+        commits,
+        commitsError,
+      };
+    } catch (error) {
+      console.error(`[${timestamp}] [git-bootstrap] 失败: ${error.message}`);
+      throw error;
     }
   });
 
@@ -274,102 +450,11 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath,
     }
 
     try {
-      const git = getGit();
-      console.debug(`[${timestamp}] [git-get-commits] 正在执行 git log 命令...`);
-
-      // 只使用本地分支名称，排除远程分支
-      let branchToUse = branch;
-      if (!branch.startsWith('origin/') && !branch.startsWith('refs/')) {
-        const localBranches = await git.branchLocal();
-        const localBranch = localBranches.all.find(b => b === branch);
-        if (localBranch) {
-          branchToUse = localBranch;
-          console.debug(`[${timestamp}] [git-get-commits] 确认为本地分支: ${localBranch}`);
-        } else {
-          // 不是本地分支，尝试作为远程分支处理（带 origin/ 前缀）
-          console.debug(`[${timestamp}] [git-get-commits] 未找到本地分支 ${branch}，尝试远程分支 origin/${branch}`);
-          branchToUse = `origin/${branch}`;
-        }
-      } else {
-        // 如果是远程分支，提取本地分支名
-        const localBranchName = branch.replace(/^origin\//, '').replace(/^refs\/heads\//, '');
-        const branches = await git.branchLocal();
-        if (branches.all.includes(localBranchName)) {
-          branchToUse = localBranchName;
-          console.debug(`[${timestamp}] [git-get-commits] 转换为本地分支: ${localBranchName}`);
-        }
-      }
-
-      console.debug(`[${timestamp}] [git-get-commits] 最终使用分支: "${branchToUse}"`);
-
-      let log;
-      if (skip > 0) {
-        const format = '%H%n%an%n%ae%n%ad%n%s%n%b%n---END---';
-        log = await git.raw([
-          'log',
-          '-n', String(limit),
-          '--no-merges',
-          `--format=${format}`,
-          '--skip', String(skip),
-          branchToUse
-        ]);
-
-        const commits = log.trim().split('---END---\n').filter(c => c.trim());
-        const parsedCommits = commits.map(commitStr => {
-          const parts = commitStr.split('\n');
-          return {
-            hash: parts[0],
-            author_name: parts[1],
-            author_email: parts[2] || '',
-            date: parts[3],
-            message: parts[4],
-            body: parts.slice(5).join('\n')
-          };
-        });
-
-        log = { all: parsedCommits };
-      } else {
-        const format = '%H%n%an%n%ae%n%ad%n%s%n%b%n---END---';
-        log = await git.raw([
-          'log',
-          '-n', String(limit),
-          '--no-merges',
-          `--format=${format}`,
-          branchToUse
-        ]);
-
-        const commits = log.trim().split('---END---\n').filter(c => c.trim());
-        const parsedCommits = commits.map(commitStr => {
-          const parts = commitStr.split('\n');
-          return {
-            hash: parts[0],
-            author_name: parts[1],
-            author_email: parts[2] || '',
-            date: parts[3],
-            message: parts[4],
-            body: parts.slice(5).join('\n')
-          };
-        });
-
-        log = { all: parsedCommits };
-      }
-
-      console.debug(`[${timestamp}] [git-get-commits] 获取到 ${log.all?.length || 0} 条提交记录`);
-
-      const filteredCommits = log.all?.filter(commit => {
-        return commit.hash && commit.message;
-      }) || [];
-
-      console.debug(`[${timestamp}] [git-get-commits] 过滤后剩余 ${filteredCommits.length} 条提交记录`);
-
-      if (filteredCommits.length > 0) {
-        console.debug(`[${timestamp}] [git-get-commits] 第一条提交:`, JSON.stringify(filteredCommits[0], null, 2));
-      }
-
-      return filteredCommits;
+      const commits = await readCommits(getGit(), branch, limit, skip);
+      console.debug(`[${timestamp}] [git-get-commits] 获取到 ${commits.length} 条提交记录`);
+      return commits;
     } catch (error) {
       console.error(`[${timestamp}] [git-get-commits] 执行失败: ${error.message}`);
-      console.error(`[${timestamp}] [git-get-commits] 错误堆栈:`, error.stack);
       throw error;
     }
   });
@@ -392,55 +477,10 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath,
     }
 
     try {
-      const git = getGit();
-      let branchToUse = branch;
-      if (!branch.startsWith('origin/') && !branch.startsWith('refs/')) {
-        const localBranches = await git.branchLocal();
-        const localBranch = localBranches.all.find(b => b === branch);
-        if (localBranch) {
-          branchToUse = localBranch;
-          console.debug(`[${timestamp}] [git-get-all-commits] 确认为本地分支: ${localBranch}`);
-        } else {
-          // 不是本地分支，尝试作为远程分支处理
-          console.debug(`[${timestamp}] [git-get-all-commits] 未找到本地分支 ${branch}，尝试远程分支 origin/${branch}`);
-          branchToUse = `origin/${branch}`;
-        }
-      } else {
-        const localBranchName = branch.replace(/^origin\//, '').replace(/^refs\/heads\//, '');
-        const localBranches = await git.branchLocal();
-        if (localBranches.all.includes(localBranchName)) {
-          branchToUse = localBranchName;
-          console.debug(`[${timestamp}] [git-get-all-commits] 转换为本地分支: ${localBranchName}`);
-        }
-      }
-
-      console.debug(`[${timestamp}] [git-get-all-commits] 使用分支: "${branchToUse}"`);
-
-      const format = '%H%n%an%n%ae%n%ad%n%s%n%b%n---END---';
-      const log = await git.raw([
-        'log',
-        '-n', '10000',
-        '--no-merges',
-        `--format=${format}`,
-        branchToUse
-      ]);
-
-      const commits = log.trim().split('---END---\n').filter(c => c.trim());
-      const parsedCommits = commits.map(commitStr => {
-        const parts = commitStr.split('\n');
-        return {
-          hash: parts[0],
-          author_name: parts[1],
-          author_email: parts[2] || '',
-          date: parts[3],
-          message: parts[4],
-          body: parts.slice(5).join('\n')
-        };
-      });
-
-      const filteredCommits = parsedCommits.filter(commit => commit.hash && commit.message);
-      console.debug(`[${timestamp}] [git-get-all-commits] 获取到 ${filteredCommits.length} 条提交记录`);
-      return filteredCommits;
+      // 搜索用全量提交：只取 subject，不再拉取 commit body
+      const commits = await readCommits(getGit(), branch, 10000, 0);
+      console.debug(`[${timestamp}] [git-get-all-commits] 获取到 ${commits.length} 条提交记录`);
+      return commits;
     } catch (error) {
       console.error(`[${timestamp}] [git-get-all-commits] 执行失败: ${error.message}`);
       throw error;
@@ -451,6 +491,181 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath,
     if (!getGit()) throw new Error('未打开项目');
     await getGit().fetch();
     return { success: true };
+  });
+
+  /**
+   * 合并提交（压缩）：把选中的连续若干条提交压缩成一条本地提交。
+   *
+   * params: { branch, shas: [最新 → 最早], title, description }
+   * - 仅允许压缩「当前已 checkout 分支」末端的一段连续提交（最新提交必须是 HEAD）；
+   * - 使用 reset --soft + commit 实现，不 rebase；成功后当前分支历史被改写；
+   * - 只改写本地历史，不自动推送；
+   * - 出现异常时回滚 HEAD（reset --soft 回原 HEAD），不破坏工作区。
+   */
+  ipcMain.handle('git-squash-commits', async (event, params) => {
+    const timestamp = formatTimestamp();
+    const { branch, shas, title, description } = params || {};
+    console.debug(`[${timestamp}] [git-squash-commits] 开始合并提交: branch=${branch}, 数量=${Array.isArray(shas) ? shas.length : 0}`);
+
+    if (!getGit()) {
+      throw new Error('未打开项目');
+    }
+    if (!Array.isArray(shas) || shas.length < 2) {
+      return { success: false, error: '至少需要选择两条提交才能合并' };
+    }
+    if (!title || !String(title).trim()) {
+      return { success: false, error: '提交信息不能为空' };
+    }
+
+    const git = getGit();
+    let originalHead = '';
+
+    try {
+      // 1. 必须在目标分支上操作（历史改写只对已 checkout 的分支生效）
+      const currentBranch = await readCurrentBranch(git);
+      if (!branch || branch !== currentBranch) {
+        return {
+          success: false,
+          error: `当前分支不是 ${branch || '(未知)'}，请先切换到该分支再合并提交`,
+        };
+      }
+
+      // 2. 最新选中的提交必须是 HEAD（只支持压缩分支末端的一段连续提交）
+      originalHead = (await git.raw(['rev-parse', 'HEAD'])).trim();
+      if (originalHead !== shas[0]) {
+        return {
+          success: false,
+          error: '合并提交需要包含当前分支最新的提交（列表最上方），请重新选择',
+        };
+      }
+
+      // 3. 校验连续性：每条提交的父提交必须是下一条选中提交
+      for (let i = 0; i < shas.length - 1; i += 1) {
+        const parent = (await git.raw(['rev-parse', `${shas[i]}^`])).trim();
+        if (parent !== shas[i + 1]) {
+          return {
+            success: false,
+            error: '选中的提交不连续，请选择一段连续的提交后再合并',
+          };
+        }
+      }
+
+      // 4. 暂存区必须干净：reset --soft 后已暂存的改动会混进压缩提交
+      const staged = (await git.raw(['diff', '--cached', '--name-only'])).trim();
+      if (staged) {
+        return {
+          success: false,
+          error: '存在已暂存的改动，请先提交或取消暂存后再合并提交',
+        };
+      }
+
+      // 5. 压缩：HEAD 回退到最早提交的父提交（工作区不变），再提交为一条
+      const earliest = shas[shas.length - 1];
+      const base = (await git.raw(['rev-parse', `${earliest}^`])).trim();
+      await git.raw(['reset', '--soft', base]);
+
+      const commitArgs = ['commit', '-m', String(title).trim()];
+      if (description && String(description).trim()) {
+        commitArgs.push('-m', String(description).trim());
+      }
+      await git.raw(commitArgs);
+
+      const newHead = (await git.raw(['rev-parse', 'HEAD'])).trim();
+      console.debug(`[${timestamp}] [git-squash-commits] 成功: ${shas.length} 条 -> ${newHead.substring(0, 8)}`);
+      return { success: true, newHead };
+    } catch (error) {
+      console.error(`[${timestamp}] [git-squash-commits] 失败: ${error.message}`);
+      // 回滚 HEAD：reset --soft 已把 HEAD 移到基点，这里恢复回原 HEAD，
+      // 索引与工作区内容保持不变，用户不会有任何改动丢失
+      if (originalHead) {
+        try {
+          await git.raw(['reset', '--soft', originalHead]);
+          console.debug(`[${timestamp}] [git-squash-commits] 已回滚到 ${originalHead.substring(0, 8)}`);
+        } catch (rollbackError) {
+          console.error(`[${timestamp}] [git-squash-commits] 回滚失败: ${rollbackError.message}`);
+        }
+      }
+      return { success: false, error: error.message };
+    }
+  });
+
+  /**
+   * 查询当前分支是否已提交到远程仓库（合并提交的前置检测）。
+   * params.shas 可选：传入后按「最早的一条选中提交」判断是否已经在远程，
+   * 因为压缩改写的是这段提交，只要它们已在远程就需要强制推送。
+   */
+  ipcMain.handle('git-get-branch-push-status', async (event, params = {}) => {
+    if (!getGit()) throw new Error('未打开项目');
+    const git = getGit();
+    const { branch, remoteRef, remote, remoteBranch } = await resolveBranchRemote(git);
+    if (!branch) {
+      return { success: true, branch: '', remoteRef: '', remote: '', remoteBranch: '', pushed: false, ahead: 0, behind: 0 };
+    }
+
+    const shas = Array.isArray(params?.shas) ? params.shas.filter(Boolean) : [];
+    const target = shas.length > 0 ? shas[shas.length - 1] : 'HEAD';
+
+    let pushed = false;
+    let ahead = 0;
+    let behind = 0;
+    if (remoteRef) {
+      // 注意：不要用 merge-base --is-ancestor 判断——simple-git 对退出码 1 也会 resolve，
+      // 改用 `git branch -r --contains <sha>`：包含该提交的远程分支列表里是否含目标远程分支
+      try {
+        const summary = await git.branch(['-r', '--contains', target]);
+        const refs = (summary.all || []).map((ref) => String(ref).replace(/^remotes\//, ''));
+        pushed = refs.includes(remoteRef);
+      } catch {
+        pushed = false;
+      }
+      try {
+        const counts = (await git.raw(['rev-list', '--left-right', '--count', `HEAD...${remoteRef}`]))
+          .trim()
+          .split(/\s+/);
+        ahead = Number(counts[0]) || 0;
+        behind = Number(counts[1]) || 0;
+      } catch {
+        // 忽略：仅用于展示
+      }
+    }
+
+    return { success: true, branch, remoteRef, remote, remoteBranch, pushed, ahead, behind };
+  });
+
+  /**
+   * 强制推送当前分支到远程（合并提交成功后询问用户是否执行）。
+   * 只允许推送当前分支；使用 --force-with-lease，远程在此期间被别人更新时会拒绝。
+   */
+  ipcMain.handle('git-force-push-branch', async (event, params = {}) => {
+    const timestamp = formatTimestamp();
+    if (!getGit()) throw new Error('未打开项目');
+
+    const git = getGit();
+    const expectedBranch = typeof params?.branch === 'string' ? params.branch : '';
+    const { branch, remote, remoteBranch, remoteRef } = await resolveBranchRemote(git);
+
+    if (!branch) return { success: false, error: '当前没有可推送的分支（可能处于分离 HEAD 状态）' };
+    if (expectedBranch && expectedBranch !== branch) {
+      return { success: false, error: `当前分支不是 ${expectedBranch}，请先切换到该分支后再推送` };
+    }
+    if (!remote || !remoteBranch) {
+      return { success: false, error: '未找到该分支对应的远程分支，无法强制推送' };
+    }
+
+    try {
+      await git.raw(['push', '--force-with-lease', remote, `HEAD:${remoteBranch}`]);
+      console.debug(`[${timestamp}] [git-force-push-branch] 强制推送成功: ${remote}/${remoteBranch}`);
+      return { success: true, remote, remoteBranch, remoteRef };
+    } catch (error) {
+      console.error(`[${timestamp}] [git-force-push-branch] 失败: ${error.message}`);
+      return {
+        success: false,
+        error: error.message,
+        remote,
+        remoteBranch,
+        remoteRef,
+      };
+    }
   });
 
   ipcMain.handle('git-pull', async (event, branch) => {

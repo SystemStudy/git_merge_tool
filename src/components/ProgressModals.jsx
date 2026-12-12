@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Modal, Progress, Alert, Card, Tag, Button, Space, Table, Tabs, message, Input, Spin, Collapse
 } from 'antd';
+import { List as VirtualList } from 'react-window';
 import {
   BranchesOutlined, CopyOutlined, SearchOutlined, CheckCircleOutlined
 } from '@ant-design/icons';
@@ -9,6 +10,7 @@ import { parseUnifiedDiff } from '../utils/diffParse';
 import { FileDiff } from './DiffView';
 import { searchBranches } from '../utils/branchSearch';
 import HighlightedText from './HighlightedText';
+import './AppModal.css';
 
 const { Search } = Input;
 
@@ -37,7 +39,7 @@ export function MergeProgressModal({ mergeProgress }) {
         <span className="progress-percent-overlay">
           {mergeProgress.total > 0 ? Math.round((mergeProgress.current / mergeProgress.total) * 100) : 0}%
         </span>
-        <div style={{ marginTop: 16, textAlign: 'center', color: '#666' }}>
+        <div style={{ marginTop: 16, textAlign: 'center', color: 'var(--app-text-secondary)' }}>
           {mergeProgress.status}
         </div>
         {mergeProgress.results.length > 0 && (
@@ -313,11 +315,11 @@ export function ConflictResolveModal({
               padding: '12px 14px',
               marginBottom: 16,
               borderRadius: 8,
-              border: '1px dashed #d6d0ff',
-              background: '#f6f4ff',
+              border: '1px dashed var(--app-border-strong)',
+              background: 'var(--app-accent-soft)',
             }}
           >
-            <div style={{ fontSize: 13, color: '#4b4b6b', marginBottom: 10 }}>
+            <div style={{ fontSize: 13, color: 'var(--app-text-secondary)', marginBottom: 10 }}>
               让 AI 分析冲突并自动写回合并结果（会读取冲突文件内容，可稍后撤销）
             </div>
             <Space wrap>
@@ -337,7 +339,7 @@ export function ConflictResolveModal({
           </div>
         )}
 
-        <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 8, color: '#333' }}>
+        <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 8, color: 'var(--app-text)' }}>
           冲突文件（共 {conflictModal.files.length} 个）：
         </div>
         {conflictModal.files.map((file, index) => (
@@ -349,9 +351,9 @@ export function ConflictResolveModal({
               alignItems: 'center',
               padding: '8px 12px',
               marginBottom: 6,
-              border: '1px solid #f0f0f0',
+              border: '1px solid var(--app-border)',
               borderRadius: 6,
-              background: file.resolved ? '#f6ffed' : '#fff'
+              background: file.resolved ? '#f6ffed' : 'var(--app-surface-solid)'
             }}
           >
             <span style={{ flex: 1, fontSize: 13, fontFamily: 'Monaco, Consolas, monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -431,7 +433,7 @@ export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert,
         width={760}
       >
         <div style={{ padding: '4px 0' }}>
-          <div style={{ color: '#8c8c8c', fontSize: 13, marginBottom: 12 }}>
+          <div style={{ color: 'var(--app-text-tertiary)', fontSize: 13, marginBottom: 12 }}>
             每个冲突分支都在自己的临时工作区里并行处理，互不影响，请勿关闭窗口。
           </div>
           {(branches || []).map((item) => {
@@ -441,11 +443,11 @@ export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert,
               <div
                 key={item.branch}
                 style={{
-                  border: '1px solid #f0f0f0',
+                  border: '1px solid var(--app-border)',
                   borderRadius: 8,
                   padding: '10px 12px',
                   marginBottom: 10,
-                  background: '#fafafa',
+                  background: 'var(--app-hover-bg)',
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -455,7 +457,7 @@ export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert,
                   </span>
                   <Tag color={status.color}>{status.text}</Tag>
                   {typeof item.cost === 'number' ? (
-                    <span style={{ color: '#8c8c8c', fontSize: 12 }}>${item.cost.toFixed(4)}</span>
+                    <span style={{ color: 'var(--app-text-tertiary)', fontSize: 12 }}>${item.cost.toFixed(4)}</span>
                   ) : null}
                 </div>
 
@@ -471,8 +473,8 @@ export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert,
                       marginTop: 8,
                       maxHeight: 110,
                       overflow: 'auto',
-                      background: '#fff',
-                      border: '1px solid #f0f0f0',
+                      background: 'var(--app-surface-solid)',
+                      border: '1px solid var(--app-border)',
                       borderRadius: 6,
                       padding: '8px 10px',
                     }}
@@ -484,7 +486,7 @@ export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert,
                 ) : null}
 
                 {item.status === 'done' && item.summary ? (
-                  <div style={{ marginTop: 6, fontSize: 13, color: '#3f3f46', whiteSpace: 'pre-wrap' }}>
+                  <div style={{ marginTop: 6, fontSize: 13, color: 'var(--app-text)', whiteSpace: 'pre-wrap' }}>
                     {item.summary}
                   </div>
                 ) : null}
@@ -508,7 +510,7 @@ export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert,
       </Space>
     ),
     children: (
-      <div style={{ whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: 1.7, color: '#3f3f46' }}>
+      <div style={{ whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: 1.7, color: 'var(--app-text)' }}>
         {note.detail || '（该文件没有额外说明）'}
       </div>
     ),
@@ -547,7 +549,7 @@ export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert,
           <>
             <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, marginBottom: 12 }}>
               <Spin size="small" />
-              <span style={{ color: '#1890ff', fontSize: 13, lineHeight: 1.7 }}>
+              <span style={{ color: 'var(--app-accent)', fontSize: 13, lineHeight: 1.7 }}>
                 {branch && (
                   <>
                     正在处理分支{' '}
@@ -564,14 +566,14 @@ export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert,
                 // 过程区只占一半高度：完整过程可滚动查看，不抢悬念
                 maxHeight: 180,
                 overflow: 'auto',
-                background: '#fafafa',
-                border: '1px solid #f0f0f0',
+                background: 'var(--app-hover-bg)',
+                border: '1px solid var(--app-border)',
                 borderRadius: 8,
                 padding: '10px 12px',
               }}
             >
               {list.length === 0 && (
-                <div style={{ color: '#bfbfbf', fontSize: 13 }}>
+                <div style={{ color: 'var(--app-text-tertiary)', fontSize: 13 }}>
                   正在启动 AI 工具...（已等待 {elapsed} 秒）
                 </div>
               )}
@@ -594,7 +596,7 @@ export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert,
               showIcon
               message="AI 已处理完成，冲突文件已标记为已解决"
               description={
-                <div style={{ color: '#8c8c8c', fontSize: 12 }}>
+                <div style={{ color: 'var(--app-text-tertiary)', fontSize: 12 }}>
                   请复核改动后再继续。
                   {typeof cost === 'number' ? ` 本次调用花费约 $${cost.toFixed(4)}。` : ''}
                 </div>
@@ -618,7 +620,7 @@ export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert,
                   defaultActiveKey={[]}
                 />
               ) : (
-                <div style={{ whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: 1.7, color: '#3f3f46' }}>
+                <div style={{ whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: 1.7, color: 'var(--app-text)' }}>
                   {summary || 'AI 未返回逐文件说明。'}
                 </div>
               )}
@@ -633,12 +635,12 @@ export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert,
 /** 单条 AI 活动：按类型区分颜色与图标，避免整屏一色分不清在做什么 */
 function AiActivityLine({ kind, text }) {
   const styleMap = {
-    thinking: { color: '#8c8c8c', icon: '💭', prefix: '思考' },
-    tool: { color: '#1677ff', icon: '🔧', prefix: '' },
-    text: { color: '#262626', icon: '💬', prefix: '' },
-    result: { color: '#8c8c8c', icon: '↳', prefix: '' },
-    system: { color: '#8c8c8c', icon: '•', prefix: '' },
-    raw: { color: '#bfbfbf', icon: '·', prefix: '' },
+    thinking: { color: 'var(--app-text-tertiary)', icon: '💭', prefix: '思考' },
+    tool: { color: 'var(--app-accent)', icon: '🔧', prefix: '' },
+    text: { color: 'var(--app-text)', icon: '💬', prefix: '' },
+    result: { color: 'var(--app-text-tertiary)', icon: '↳', prefix: '' },
+    system: { color: 'var(--app-text-tertiary)', icon: '•', prefix: '' },
+    raw: { color: 'var(--app-text-tertiary)', icon: '·', prefix: '' },
   };
   const style = styleMap[kind] || styleMap.raw;
   const isThinking = kind === 'thinking';
@@ -673,7 +675,7 @@ function FileIcon({ status }) {
     added: { letter: 'A', color: '#389e0d' },
     deleted: { letter: 'D', color: '#cf1322' },
     renamed: { letter: 'R', color: '#d46b08' },
-    modified: { letter: 'M', color: '#0969da' },
+    modified: { letter: 'M', color: 'var(--app-accent)' },
   };
   const meta = MAP[status] || MAP.modified;
   return (
@@ -828,7 +830,7 @@ export function AiBranchResultModal({ aiBranchResult, onConfirm }) {
                     <span style={{ color: '#cf1322', marginLeft: 4 }}>-{entry.file.deletions}</span>
                   </span>
                 ) : (
-                  <span style={{ fontSize: 12, color: '#8c8c8c', whiteSpace: 'nowrap' }}>
+                  <span style={{ fontSize: 12, color: 'var(--app-text-tertiary)', whiteSpace: 'nowrap' }}>
                     （无改动）
                   </span>
                 )}
@@ -839,7 +841,7 @@ export function AiBranchResultModal({ aiBranchResult, onConfirm }) {
                 {entry.file ? (
                   <FileDiff file={entry.file} />
                 ) : (
-                  <div style={{ fontSize: 13, color: '#8c8c8c', padding: '6px 0' }}>
+                  <div style={{ fontSize: 13, color: 'var(--app-text-tertiary)', padding: '6px 0' }}>
                     该文件最终没有任何改动。
                   </div>
                 )}
@@ -849,16 +851,16 @@ export function AiBranchResultModal({ aiBranchResult, onConfirm }) {
                     style={{
                       marginTop: 10,
                       padding: '8px 10px',
-                      background: '#fafafa',
-                      borderLeft: '3px solid #d6e4ff',
+                      background: 'var(--app-hover-bg)',
+                      borderLeft: '3px solid var(--app-border-strong)',
                       borderRadius: 4,
                       fontSize: 12,
                       lineHeight: 1.7,
-                      color: '#595959',
+                      color: 'var(--app-text-secondary)',
                       whiteSpace: 'pre-wrap',
                     }}
                   >
-                    <div style={{ color: '#8c8c8c', marginBottom: 4 }}>AI 合并说明</div>
+                    <div style={{ color: 'var(--app-text-tertiary)', marginBottom: 4 }}>AI 合并说明</div>
                     {entry.note}
                   </div>
                 ) : null}
@@ -876,8 +878,8 @@ export function AiBranchResultModal({ aiBranchResult, onConfirm }) {
               size="small"
               style={{
                 marginBottom: 12,
-                borderColor: failed ? '#ffccc7' : (isReverted || cancelledOnly) ? '#ffe7ba' : '#d9d9d9',
-                background: (isReverted || cancelledOnly) ? '#fffbf5' : '#fff',
+                borderColor: failed ? '#ffccc7' : (isReverted || cancelledOnly) ? '#ffe7ba' : 'var(--app-border)',
+                background: (isReverted || cancelledOnly) ? '#fffbf5' : 'var(--app-surface-solid)',
               }}
               title={
                 <Space size={8} wrap>
@@ -916,7 +918,7 @@ export function AiBranchResultModal({ aiBranchResult, onConfirm }) {
 
               {(record.items || []).map((item, index) => (
                 <div key={index} style={{ marginBottom: index === record.items.length - 1 ? 0 : 10 }}>
-                  <div style={{ fontSize: 12, color: '#8c8c8c', marginBottom: 4 }}>
+                  <div style={{ fontSize: 12, color: 'var(--app-text-tertiary)', marginBottom: 4 }}>
                     提交 {item.sha ? item.sha.substring(0, 8) : ''}
                     {item.toolLabel ? ` · ${item.toolLabel}` : ''}
                     {typeof item.cost === 'number' ? ` · 花费约 $${item.cost.toFixed(4)}` : ''}
@@ -930,11 +932,11 @@ export function AiBranchResultModal({ aiBranchResult, onConfirm }) {
               {collapseItems.length > 0 ? (
                 <Collapse ghost size="small" items={collapseItems} defaultActiveKey={[]} />
               ) : summaries.length > 0 ? (
-                <div style={{ whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: 1.7, color: '#3f3f46' }}>
+                <div style={{ whiteSpace: 'pre-wrap', fontSize: 13, lineHeight: 1.7, color: 'var(--app-text)' }}>
                   {summaries.join('\n')}
                 </div>
               ) : (
-                <div style={{ fontSize: 13, color: '#8c8c8c' }}>
+                <div style={{ fontSize: 13, color: 'var(--app-text-tertiary)' }}>
                   {skipped ? '该分支没有产生改动。' : 'AI 未返回逐文件说明。'}
                 </div>
               )}
@@ -972,7 +974,7 @@ export function CherryPickProgressModal({ cherryPickProgress }) {
         <span className="progress-percent-overlay">
           {cherryPickProgress.total > 0 ? Math.round((cherryPickProgress.current / cherryPickProgress.total) * 100) : 0}%
         </span>
-        <div style={{ marginTop: 16, textAlign: 'center', color: '#666' }}>
+        <div style={{ marginTop: 16, textAlign: 'center', color: 'var(--app-text-secondary)' }}>
           {cherryPickProgress.status}
         </div>
         {cherryPickProgress.results.length > 0 && (
@@ -1025,7 +1027,7 @@ export function RefreshLoadingModal({ visible }) {
     >
       <div style={{ padding: '32px 0', textAlign: 'center' }}>
         <Spin size="large" />
-        <div style={{ marginTop: 20, color: '#1890ff', fontSize: 16, fontWeight: 500 }}>
+        <div style={{ marginTop: 20, color: 'var(--app-accent)', fontSize: 16, fontWeight: 500 }}>
           正在同步远程仓库分支提交内容...
         </div>
       </div>
@@ -1223,7 +1225,7 @@ export function ConflictProgressModal({ conflictProgress }) {
         <span className="progress-percent-overlay">
           {conflictProgress.total > 0 ? Math.round((conflictProgress.current / conflictProgress.total) * 100) : 0}%
         </span>
-        <div style={{ marginTop: 8, color: '#666' }}>
+        <div style={{ marginTop: 8, color: 'var(--app-text-secondary)' }}>
           {conflictProgress.status}
         </div>
       </div>
@@ -1385,7 +1387,7 @@ export function ChangeDetectResultModal({ changeDetectResultModal, setChangeDete
                           <div style={{ color: '#cf1322', fontWeight: 500, marginBottom: 4 }}>
                             {'\u2717'} {subject}
                           </div>
-                          <div style={{ fontSize: 12, color: '#666' }}>
+                          <div style={{ fontSize: 12, color: 'var(--app-text-secondary)' }}>
                             缺失分支: {branches.join(', ')}
                           </div>
                         </div>
@@ -1399,7 +1401,7 @@ export function ChangeDetectResultModal({ changeDetectResultModal, setChangeDete
               style={{ marginBottom: 16 }}
             />
             <div style={{ marginTop: 12 }}>
-              <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 8, color: '#333' }}>各分支检测详情</div>
+              <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 8, color: 'var(--app-text)' }}>各分支检测详情</div>
               {changeDetectResultModal.results.map((result, index) => (
                 <Card
                   key={index}
@@ -1501,7 +1503,7 @@ export function VersionDetectResultModal({ versionDetectResultModal, setVersionD
               <Card
                 key={index}
                 size="small"
-                title={<span><BranchesOutlined style={{ marginRight: 8 }} />{branchResult.targetBranch}{data.tagPattern ? <span style={{ marginLeft: 8, color: '#999', fontWeight: 'normal', fontSize: 12 }}>匹配范围 {data.tagPattern}</span> : null}</span>}
+                title={<span><BranchesOutlined style={{ marginRight: 8 }} />{branchResult.targetBranch}{data.tagPattern ? <span style={{ marginLeft: 8, color: 'var(--app-text-secondary)', fontWeight: 'normal', fontSize: 12 }}>匹配范围 {data.tagPattern}</span> : null}</span>}
                 style={{ marginBottom: 12 }}
               >
                 {branchResult.error ? (
@@ -1520,7 +1522,7 @@ export function VersionDetectResultModal({ versionDetectResultModal, setVersionD
                         title: '匹配Tag',
                         dataIndex: 'matchedTag',
                         key: 'matchedTag',
-                        render: (text) => text !== '-' ? <Tag color="blue">{text}</Tag> : <span style={{ color: '#999' }}>-</span>
+                        render: (text) => text !== '-' ? <Tag color="blue">{text}</Tag> : <span style={{ color: 'var(--app-text-secondary)' }}>-</span>
                       },
                       {
                         title: '匹配时间',
@@ -1533,7 +1535,7 @@ export function VersionDetectResultModal({ versionDetectResultModal, setVersionD
                         title: '最新Tag',
                         dataIndex: 'latestTag',
                         key: 'latestTag',
-                        render: (text) => text !== '-' ? <Tag color="green">{text}</Tag> : <span style={{ color: '#999' }}>-</span>
+                        render: (text) => text !== '-' ? <Tag color="green">{text}</Tag> : <span style={{ color: 'var(--app-text-secondary)' }}>-</span>
                       },
                       {
                         title: '最新时间',
@@ -1562,10 +1564,158 @@ export function VersionDetectResultModal({ versionDetectResultModal, setVersionD
  * 搜索使用 fzf 风格子序列匹配：输入 fld 可匹配 fix/lirs/dev，
  * 输入 fiv 也能匹配（不要求连续）；支持 ↑/↓ 选择、Enter 确认。
  */
+/**
+ * 强制推送确认弹窗：必须输入「确认」才能点击确定，防止误操作覆盖远程历史。
+ */
+export function ForcePushModal({
+  open, remoteRef, input, loading, onChangeInput, onOk, onCancel,
+}) {
+  const confirmed = input.trim() === '确认';
+
+  return (
+    <Modal
+      title="强制推送远程分支"
+      rootClassName="app-themed-modal"
+      open={open}
+      onOk={onOk}
+      onCancel={onCancel}
+      okText="确定"
+      cancelText="取消"
+      confirmLoading={loading}
+      width={520}
+      maskClosable={!loading}
+      keyboard={!loading}
+      okButtonProps={{ danger: true, disabled: !confirmed }}
+    >
+      <div style={{ fontSize: 13, lineHeight: 1.8, color: 'var(--app-text-secondary)' }}>
+        本地提交已压缩完成。是否强制推送远程分支{' '}
+        <b style={{ color: 'var(--app-text)' }}>{remoteRef || '远程分支'}</b>？
+      </div>
+      <div style={{ marginTop: 8, fontSize: 13, lineHeight: 1.8, color: 'var(--app-text-secondary)' }}>
+        强制推送会覆盖远程分支历史，请确认没有其他人正在基于该分支工作。
+        请在下方输入「确认」后点击「确定」。
+      </div>
+      <Input
+        style={{ marginTop: 12 }}
+        value={input}
+        onChange={(event) => onChangeInput(event.target.value)}
+        placeholder="请输入 确认"
+        disabled={loading}
+        onPressEnter={() => {
+          if (confirmed && !loading) onOk();
+        }}
+      />
+    </Modal>
+  );
+}
+
+/**
+ * 合并提交（压缩）弹窗。
+ * 提交信息默认取最早的一条选中提交，描述默认取其余选中提交的标题。
+ */
+export function SquashCommitsModal({
+  open, count, title, description, loading,
+  onChangeTitle, onChangeDescription, onOk, onCancel,
+}) {
+  return (
+    <Modal
+      title="合并提交"
+      rootClassName="app-themed-modal"
+      open={open}
+      onOk={onOk}
+      onCancel={onCancel}
+      okText="合并提交"
+      cancelText="取消"
+      confirmLoading={loading}
+      width={560}
+      maskClosable={!loading}
+      keyboard={!loading}
+    >
+      <div style={{ marginBottom: 16, fontSize: 12, lineHeight: 1.7, color: 'var(--app-text-secondary)' }}>
+        将把选中的 {count} 条提交压缩为一条本地提交（仅改写本地历史，不会自动推送）。
+      </div>
+      <div style={{ marginBottom: 8, fontWeight: 500 }}>提交信息</div>
+      <Input
+        value={title}
+        onChange={(event) => onChangeTitle(event.target.value)}
+        placeholder="压缩后的提交标题"
+        maxLength={200}
+        disabled={loading}
+      />
+      <div style={{ marginTop: 16, marginBottom: 8, fontWeight: 500 }}>提交描述</div>
+      <Input.TextArea
+        value={description}
+        onChange={(event) => onChangeDescription(event.target.value)}
+        placeholder="提交描述（默认取其余选中提交的标题）"
+        autoSize={{ minRows: 5, maxRows: 10 }}
+        disabled={loading}
+      />
+    </Modal>
+  );
+}
+
+// 分支切换列表：固定行高（react-window v2 虚拟化需要），列表上限 360px
+const BRANCH_ROW_HEIGHT = 44;
+const BRANCH_LIST_MAX_HEIGHT = 360;
+
+/**
+ * 虚拟化分支行：只渲染可见区域的行，几千个分支也能秒开。
+ * react-window v2 会传入 index / style，其余来自 rowProps。
+ */
+function BranchSwitcherRow({
+  index, style, items, selectedViewBranch, currentBranch, originalBranch, onSelect,
+}) {
+  const item = items[index];
+  if (!item) return null;
+  const { branch, ranges } = item;
+  const selected = selectedViewBranch === branch;
+
+  return (
+    <div style={{ ...style, padding: '4px 0' }}>
+      <div
+        className={`branch-switcher-item${selected ? ' branch-switcher-item-selected' : ''}`}
+        onClick={() => onSelect(branch)}
+        style={{
+          height: BRANCH_ROW_HEIGHT - 8,
+          padding: '0 12px',
+          cursor: 'pointer',
+          background: selected ? 'var(--app-accent-soft)' : 'transparent',
+          border: selected ? '1px solid var(--app-accent)' : '1px solid transparent',
+          borderRadius: 4,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          overflow: 'hidden',
+        }}
+        onMouseEnter={(e) => {
+          if (!selected) e.currentTarget.style.background = 'var(--app-hover-bg)';
+        }}
+        onMouseLeave={(e) => {
+          if (!selected) e.currentTarget.style.background = 'transparent';
+        }}
+      >
+        <span className="branch-item-name" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
+          <BranchesOutlined style={{ marginRight: 8 }} />
+          <HighlightedText text={branch} ranges={ranges} />
+        </span>
+        <Space size="small" style={{ flexShrink: 0 }}>
+          {branch === currentBranch && (
+            <Tag color="green" style={{ margin: 0 }}>当前</Tag>
+          )}
+          {branch === originalBranch && branch !== currentBranch && (
+            <Tag color="blue" style={{ margin: 0 }}>初始</Tag>
+          )}
+        </Space>
+      </div>
+    </div>
+  );
+}
+
 export function BranchSwitcherModal({
   branchSwitcherVisible, setBranchSwitcherVisible,
   branchSearchText, setBranchSearchText,
-  branches, selectedViewBranch, setSelectedViewBranch,
+  branches, branchesLoading,
+  selectedViewBranch, setSelectedViewBranch,
   setViewBranch, setSelectedCommits, setSearchText, setShowMyCommits,
   currentBranch, originalBranch
 }) {
@@ -1595,14 +1745,13 @@ export function BranchSwitcherModal({
     return () => clearTimeout(timer);
   }, [branchSwitcherVisible]);
 
-  // 键盘移动选中项时，保证其滚动到可视区域
+  // 键盘移动选中项时，保证其滚动到可视区域（虚拟列表用命令式 API）
   React.useEffect(() => {
     if (!branchSwitcherVisible) return;
-    const container = listRef.current;
-    if (!container) return;
-    const selected = container.querySelector('.branch-switcher-item-selected');
-    selected?.scrollIntoView({ block: 'nearest' });
-  }, [selectedViewBranch, branchSwitcherVisible]);
+    const index = filteredBranches.findIndex((item) => item.branch === selectedViewBranch);
+    if (index < 0) return;
+    listRef.current?.scrollToRow?.({ index, align: 'smart' });
+  }, [selectedViewBranch, branchSwitcherVisible, filteredBranches]);
 
   const handleConfirm = () => {
     // 正常流程下选中项一定在结果中；兜底取第一个匹配项
@@ -1649,6 +1798,7 @@ export function BranchSwitcherModal({
   return (
     <Modal
       title="切换分支 (仅切换视图，不切换当前分支)"
+      rootClassName="app-themed-modal"
       open={branchSwitcherVisible}
       onOk={handleConfirm}
       onCancel={() => {
@@ -1670,60 +1820,41 @@ export function BranchSwitcherModal({
           allowClear
         />
         {branchSearchText ? (
-          <div style={{ marginBottom: 8, fontSize: 12, color: '#8c8c8c' }}>
+          <div style={{ marginBottom: 8, fontSize: 12, color: 'var(--app-text-tertiary)' }}>
             匹配 {filteredBranches.length} / 共 {branches.length} 个分支
           </div>
         ) : null}
-        {filteredBranches.length === 0 ? (
-          <div style={{ textAlign: 'center', padding: '20px', color: '#999' }}>
+        {branchesLoading ? (
+          <div style={{ textAlign: 'center', padding: '28px 0', color: 'var(--app-text-secondary)' }}>
+            <Spin />
+            <div style={{ marginTop: 10, fontSize: 12 }}>正在加载分支列表…</div>
+          </div>
+        ) : filteredBranches.length === 0 ? (
+          <div style={{ textAlign: 'center', padding: '20px', color: 'var(--app-text-secondary)' }}>
             {branchSearchText ? '未找到匹配的分支' : '暂无可用分支'}
           </div>
         ) : (
           <>
-            <div ref={listRef} style={{ maxHeight: 360, overflow: 'auto' }}>
-              {filteredBranches.map(({ branch, ranges }) => (
-                <div
-                  key={branch}
-                  className={`branch-switcher-item${selectedViewBranch === branch ? ' branch-switcher-item-selected' : ''}`}
-                  onClick={() => setSelectedViewBranch(branch)}
-                  style={{
-                    padding: '8px 12px',
-                    cursor: 'pointer',
-                    background: selectedViewBranch === branch ? '#eef2ff' : 'transparent',
-                    border: selectedViewBranch === branch ? '1px solid #4F46E5' : '1px solid transparent',
-                    borderRadius: 4,
-                    marginBottom: 4,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between'
-                  }}
-                  onMouseEnter={(e) => {
-                    if (selectedViewBranch !== branch) {
-                      e.currentTarget.style.background = '#f5f5f5';
-                    }
-                  }}
-                  onMouseLeave={(e) => {
-                    if (selectedViewBranch !== branch) {
-                      e.currentTarget.style.background = 'transparent';
-                    }
-                  }}
-                >
-                  <span className="branch-item-name" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
-                    <BranchesOutlined style={{ marginRight: 8 }} />
-                    <HighlightedText text={branch} ranges={ranges} />
-                  </span>
-                  <Space size="small" style={{ flexShrink: 0 }}>
-                    {branch === currentBranch && (
-                      <Tag color="green" style={{ margin: 0 }}>当前</Tag>
-                    )}
-                    {branch === originalBranch && branch !== currentBranch && (
-                      <Tag color="blue" style={{ margin: 0 }}>初始</Tag>
-                    )}
-                  </Space>
-                </div>
-              ))}
-            </div>
-            <div style={{ marginTop: 8, fontSize: 12, color: '#bfbfbf', textAlign: 'right' }}>
+            {/* 虚拟列表：只渲染可见行，上千个分支也不会卡住弹窗 */}
+            <VirtualList
+              listRef={listRef}
+              rowCount={filteredBranches.length}
+              rowHeight={BRANCH_ROW_HEIGHT}
+              rowComponent={BranchSwitcherRow}
+              rowProps={{
+                items: filteredBranches,
+                selectedViewBranch,
+                currentBranch,
+                originalBranch,
+                onSelect: setSelectedViewBranch,
+              }}
+              overscanCount={8}
+              style={{
+                height: Math.min(filteredBranches.length * BRANCH_ROW_HEIGHT, BRANCH_LIST_MAX_HEIGHT),
+                width: '100%',
+              }}
+            />
+            <div style={{ marginTop: 8, fontSize: 12, color: 'var(--app-text-tertiary)', textAlign: 'right' }}>
               ↑↓ 选择 · Enter 确认
             </div>
           </>

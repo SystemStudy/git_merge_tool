@@ -1,0 +1,89 @@
+/**
+ * 应用内弹窗的主题化外观。
+ *
+ * antd 默认弹窗是纯白/纯深色的“标准样式”，与本应用的玻璃拟态、边框宽度、
+ * 圆角、字号变量不一致。这里给弹窗加 rootClassName="app-themed-modal"，
+ * 用 --app-* 变量重绘容器、标题、正文与底部按钮，使其与当前主题统一。
+ */
+.app-themed-modal .ant-modal-content {
+  background: var(--app-surface-solid);
+  border: var(--app-border-width) solid var(--app-border);
+  border-radius: var(--app-radius-sm);
+  box-shadow: var(--app-shadow);
+  padding: 18px 20px;
+  color: var(--app-text);
+  font-size: var(--app-font-size);
+}
+
+.app-themed-modal .ant-modal-header {
+  background: transparent;
+  border-bottom: var(--app-border-width) solid var(--app-border);
+  margin-bottom: 14px;
+  padding-bottom: 12px;
+}
+
+.app-themed-modal .ant-modal-title {
+  color: var(--app-text);
+  font-size: calc(var(--app-font-size) + 2px);
+  font-weight: 600;
+}
+
+.app-themed-modal .ant-modal-close {
+  color: var(--app-text-secondary);
+}
+
+.app-themed-modal .ant-modal-close:hover {
+  color: var(--app-text);
+  background: var(--app-hover-bg);
+}
+
+.app-themed-modal .ant-modal-body {
+  color: var(--app-text);
+  font-size: var(--app-font-size);
+}
+
+.app-themed-modal .ant-modal-footer {
+  border-top: none;
+  margin-top: 16px;
+}
+
+/* 底部按钮：沿用主题圆角与字号 */
+.app-themed-modal .ant-modal-footer .ant-btn {
+  border-radius: var(--app-radius-sm);
+  font-size: var(--app-font-size);
+}
+
+/* 确认类弹窗（modal.confirm）没有 .ant-modal-header，单独给标题与正文排版 */
+.app-themed-modal .ant-modal-confirm-title {
+  color: var(--app-text);
+  font-size: calc(var(--app-font-size) + 1px);
+  font-weight: 600;
+}
+
+.app-themed-modal .ant-modal-confirm-content {
+  color: var(--app-text-secondary);
+  font-size: var(--app-font-size);
+  margin-top: 10px;
+}
+
+.app-themed-modal .ant-modal-confirm-btns .ant-btn {
+  border-radius: var(--app-radius-sm);
+  font-size: var(--app-font-size);
+}
+
+/* 弹窗内的输入控件与主题一致 */
+.app-themed-modal .ant-input,
+.app-themed-modal .ant-input-textarea textarea,
+.app-themed-modal .ant-input-number {
+  background: var(--app-hover-bg);
+  border-color: var(--app-border);
+  border-radius: var(--app-radius-sm);
+  color: var(--app-text);
+}
+
+.app-themed-modal .ant-input:focus,
+.app-themed-modal .ant-input-focused,
+.app-themed-modal .ant-input-textarea textarea:focus {
+  border-color: var(--app-accent);
+  box-shadow: 0 0 0 2px var(--app-accent-soft);
+}

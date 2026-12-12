@@ -25,7 +25,7 @@ export const CommitItem = memo(({ commit, isSelected, onToggle }) => {
     }
   }, [commit.hash, onToggle]);
 
-  const backgroundColor = isSelected ? '#eef2ff' : 'transparent';
+  const backgroundColor = isSelected ? 'var(--app-accent-soft)' : 'transparent';
 
   return (
     <div 
@@ -35,7 +35,7 @@ export const CommitItem = memo(({ commit, isSelected, onToggle }) => {
         display: 'flex',
         alignItems: 'center',
         padding: '8px 12px',
-        borderBottom: '1px solid #f0f0f0',
+        borderBottom: '1px solid var(--app-border)',
         cursor: 'pointer',
         userSelect: 'none',
         backgroundColor: backgroundColor,
@@ -53,10 +53,10 @@ export const CommitItem = memo(({ commit, isSelected, onToggle }) => {
           marginRight: '12px',
           fontFamily: 'Monaco, Consolas, monospace',
           fontSize: '12px',
-          backgroundColor: '#f5f5f5',
+          backgroundColor: 'var(--app-code-bg)',
           padding: '2px 6px',
           borderRadius: '4px',
-          color: isSelected ? '#4F46E5' : '#666'
+          color: isSelected ? 'var(--app-accent)' : 'var(--app-text-secondary)'
         }}>
           {commit.hash?.substring(0, 8)}
         </code>
@@ -74,7 +74,7 @@ export const CommitItem = memo(({ commit, isSelected, onToggle }) => {
       <span style={{ 
         width: '120px', 
         marginRight: '12px',
-        color: '#999',
+        color: 'var(--app-text-secondary)',
         fontSize: '12px'
       }}>
         {formatCommitDate(commit.date)}
@@ -84,7 +84,7 @@ export const CommitItem = memo(({ commit, isSelected, onToggle }) => {
         overflow: 'hidden',
         textOverflow: 'ellipsis',
         whiteSpace: 'nowrap',
-        color: isSelected ? '#262626' : '#595959'
+        color: isSelected ? 'var(--app-text)' : 'var(--app-text-secondary)'
       }}>
         {commit.message || '-'}
       </span>
@@ -118,19 +118,19 @@ export const CommitRow = ({ index, style, data }) => {
         display: 'flex',
         alignItems: 'center',
         padding: '8px 12px',
-        borderBottom: '1px solid #f0f0f0',
+        borderBottom: '1px solid var(--app-border)',
         cursor: 'pointer',
         userSelect: 'none',
-        backgroundColor: isSelected ? '#eef2ff' : 'transparent'
+        backgroundColor: isSelected ? 'var(--app-accent-soft)' : 'transparent'
       }}
       onClick={handleClick}
       onMouseEnter={(e) => {
         if (!isSelected) {
-          e.currentTarget.style.backgroundColor = '#f5f5f5';
+          e.currentTarget.style.backgroundColor = 'var(--app-hover-bg)';
         }
       }}
       onMouseLeave={(e) => {
-        e.currentTarget.style.backgroundColor = isSelected ? '#eef2ff' : 'transparent';
+        e.currentTarget.style.backgroundColor = isSelected ? 'var(--app-accent-soft)' : 'transparent';
       }}
     >
       <Checkbox
@@ -143,7 +143,7 @@ export const CommitRow = ({ index, style, data }) => {
           marginRight: '12px',
           fontFamily: 'Monaco, Consolas, monospace',
           fontSize: '12px',
-          backgroundColor: '#f5f5f5',
+          backgroundColor: 'var(--app-code-bg)',
           padding: '2px 6px',
           borderRadius: '4px'
         }}>
@@ -162,7 +162,7 @@ export const CommitRow = ({ index, style, data }) => {
       <span style={{
         width: '120px',
         marginRight: '12px',
-        color: '#999',
+        color: 'var(--app-text-secondary)',
         fontSize: '12px'
       }}>
         {formatCommitDate(commit.date)}

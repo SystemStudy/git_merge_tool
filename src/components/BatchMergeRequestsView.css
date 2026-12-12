@@ -1,0 +1,82 @@
+/* 合并请求批量通过：画布视图 */
+.batch-mr-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 20px 22px;
+  overflow: hidden;
+}
+
+.batch-mr-view-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--app-border);
+  flex-shrink: 0;
+}
+
+.batch-mr-view-heading {
+  display: flex;
+  gap: 12px;
+  min-width: 0;
+}
+
+.batch-mr-view-icon {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: var(--app-accent-soft);
+  color: var(--app-accent);
+  font-size: 17px;
+}
+
+.batch-mr-view-title {
+  margin: 0;
+  font-size: calc(var(--app-font-size) + 2px);
+  font-weight: 600;
+  color: var(--app-text);
+  line-height: 1.4;
+}
+
+.batch-mr-view-desc {
+  margin: 4px 0 0;
+  font-size: calc(var(--app-font-size) - 2px);
+  line-height: 1.7;
+  color: var(--app-text-secondary);
+  max-width: 720px;
+}
+
+.batch-mr-view-status {
+  margin-top: 6px;
+  flex-shrink: 0;
+}
+
+.batch-mr-view-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-top: 18px;
+}
+
+/* 画布中的面板占满宽度，结果列表可以更高 */
+.batch-mr-view .batch-mr-panel {
+  max-width: 980px;
+}
+
+.batch-mr-view .batch-mr-input {
+  font-size: calc(var(--app-font-size) - 1.5px);
+}
+
+.batch-mr-view .batch-mr-results {
+  max-height: none;
+  flex: 1;
+  min-height: 120px;
+  overflow-y: auto;
+}

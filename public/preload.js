@@ -6,9 +6,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   projects: {
     getRecent: () => ipcRenderer.invoke('get-recent-projects'),
     remove: (projectPath) => ipcRenderer.invoke('remove-recent-project', projectPath),
+    // 工作区手动拖拽排序：按给定路径顺序重排最近项目
+    reorder: (orderedPaths) => ipcRenderer.invoke('reorder-recent-projects', orderedPaths),
     selectDirectory: () => ipcRenderer.invoke('select-directory'),
     open: (projectPath) => ipcRenderer.invoke('open-project', projectPath),
-    setActive: (projectPath) => ipcRenderer.invoke('set-active-project', projectPath)
+    setActive: (projectPath) => ipcRenderer.invoke('set-active-project', projectPath),
+    // 工作区布局：文件夹树 + 项目归属（持久化在 git-merge-assistant-projects.json）
+    getWorkspaceLayout: () => ipcRenderer.invoke('get-workspace-layout'),
+    saveWorkspaceLayout: (layout) => ipcRenderer.invoke('save-workspace-layout', layout)
   },
 
   // 设置相关
@@ -25,6 +30,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Git操作
   git: {
+    // 首屏聚合加载：一次 IPC 返回启动数据（设置 / 当前分支 / 用户 / 提交列表，可按需带分支列表）
+    bootstrap: (options) => ipcRenderer.invoke('git-bootstrap', options),
     getBranches: () => ipcRenderer.invoke('git-get-branches'),
     getCurrentBranch: () => ipcRenderer.invoke('git-get-current-branch'),
     getCommits: (branch, limit, skip) => ipcRenderer.invoke('git-get-commits', branch, limit, skip),
@@ -71,6 +78,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     applyVersionReplacement: (params, cwd) => ipcRenderer.invoke('git-apply-version-replacement', params, cwd),
     squashIntoParent: (params, cwd) => ipcRenderer.invoke('git-squash-into-parent', params, cwd),
     checkBehind: (branch) => ipcRenderer.invoke('git-check-behind', branch),
+    // 合并提交：把选中的连续提交压缩成一条本地提交（仅当前分支末端，不自动推送）
+    squashCommits: (params) => ipcRenderer.invoke('git-squash-commits', params),
+    // 合并提交前置检测：当前分支/选中提交是否已推送到远程
+    getBranchPushStatus: (params) => ipcRenderer.invoke('git-get-branch-push-status', params),
+    // 强制推送当前分支到远程（合并提交成功后由用户确认）
+    forcePushBranch: (params) => ipcRenderer.invoke('git-force-push-branch', params),
     mergeContinue: () => ipcRenderer.invoke('git-merge-continue'),
     mergeAbort: () => ipcRenderer.invoke('git-merge-abort'),
     // 多分支并行遴选：临时工作区（worktree）生命周期与免 checkout 推送
@@ -88,7 +101,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getMergeRequests: (serverUrl, token, projectId, sourceBranch, targetBranch) =>
       ipcRenderer.invoke('gitlab-get-merge-requests', serverUrl, token, projectId, sourceBranch, targetBranch),
     createMergeRequest: (serverUrl, token, projectId, sourceBranch, targetBranch, title, description, removeSourceBranch = true) =>
-      ipcRenderer.invoke('gitlab-create-merge-request', serverUrl, token, projectId, sourceBranch, targetBranch, title, description, removeSourceBranch)
+      ipcRenderer.invoke('gitlab-create-merge-request', serverUrl, token, projectId, sourceBranch, targetBranch, title, description, removeSourceBranch),
+    // 批量通过合并请求：按项目路径 + iid 查询详情 / 执行合并
+    getMergeRequest: (serverUrl, token, projectPath, iid) =>
+      ipcRenderer.invoke('gitlab-get-merge-request', serverUrl, token, projectPath, iid),
+    mergeMergeRequest: (serverUrl, token, projectPath, iid) =>
+      ipcRenderer.invoke('gitlab-merge-merge-request', serverUrl, token, projectPath, iid)
   },
 
   // 远程仓库操作（基于当前项目原生 git remote）
@@ -134,7 +152,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     showMessageBox: (options) => ipcRenderer.invoke('show-message-box', options),
     showErrorBox: (title, content) => ipcRenderer.invoke('show-error-box', title, content),
     exportLogZip: () => ipcRenderer.invoke('export-log-zip'),
-    openFileInEditor: (filePath) => ipcRenderer.invoke('open-file-in-editor', filePath)
+    openFileInEditor: (filePath) => ipcRenderer.invoke('open-file-in-editor', filePath),
+    // 读取操作系统已安装字体（应用设置 → 界面字体）；{ force: true } 时跳过主进程缓存
+    listFonts: (options) => ipcRenderer.invoke('system-list-fonts', options)
   },
 
   // 窗口控制

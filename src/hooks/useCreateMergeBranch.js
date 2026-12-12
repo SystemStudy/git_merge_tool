@@ -9,7 +9,8 @@
  * 4. 处理完成后按分支展示处理结果，用户可标记撤回并重新遴选；
  * 5. 处理成功（且未撤回）的分支继续推送合并分支并创建合并请求。
  */
-import { message } from 'antd';
+import { message } from '../utils/feedback';
+
 import { normalizeVersion } from '../utils/versionBaseline';
 import { runCherryPickLoop } from './useCherryPickLoop';
 import {
@@ -43,7 +44,8 @@ export const useCreateMergeBranch = ({
   setLoading,
   setMergeProgress,
   setMergeResultModal,
-  setSettingsVisible,
+  // 应用设置抽屉的打开入口（主界面侧边栏统一提供）
+  openSettings,
   setConflictModal,
   handleAutoMergeLanguageFiles,
   conflictResolveRef,
@@ -62,6 +64,8 @@ export const useCreateMergeBranch = ({
   aiBranchResultRef,
   // 用户取消整批 AI 处理时置位，worker 据此停止领取剩余分支
   aiCancelRef,
+  // 任务结束回调：把结果上报给左侧工作区状态灯
+  onTaskResult,
 }) => {
   const handleCreateMergeBranch = async (withVersion = false) => {
     const timestamp = new Date().toISOString();
@@ -92,7 +96,7 @@ export const useCreateMergeBranch = ({
     if (!settings.gitlabServerUrl || !settings.gitlabAccessToken) {
       console.warn(`[${timestamp}] [handleCreateMergeBranch] GitLab配置缺失`);
       message.warning('请先配置GitLab服务器地址和访问令牌');
-      setSettingsVisible(true);
+      openSettings?.();
       setLoading(false);
       return;
     }
@@ -1328,7 +1332,15 @@ export const useCreateMergeBranch = ({
         results: results
       });
 
-      if (results.every(r => r.success)) {
+      const allSucceeded = results.every(r => r.success);
+      onTaskResult?.(
+        allSucceeded,
+        allSucceeded
+          ? `已创建 ${results.length} 个合并分支/合并请求`
+          : `成功 ${results.filter(r => r.success).length} 个，失败 ${results.filter(r => !r.success).length} 个`
+      );
+
+      if (allSucceeded) {
         message.success('所有合并分支和合并请求创建成功！');
       } else {
         message.warning('部分合并请求创建失败，请查看详情');
@@ -1337,6 +1349,7 @@ export const useCreateMergeBranch = ({
     } catch (error) {
       const errorTimestamp = new Date().toISOString();
       console.error(`[${errorTimestamp}] [handleCreateMergeBranch] 创建合并分支失败:`, error);
+      onTaskResult?.(false, `创建合并分支失败: ${error.message}`);
       message.error('创建合并分支失败: ' + error.message);
       setMergeProgress(prev => ({
         ...prev,

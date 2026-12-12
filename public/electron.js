@@ -38,7 +38,11 @@ const store = new Store({
       defaultPushSourceEnabled: true,
       defaultDeleteSourceEnabled: true,
       authorReplaceEmail: '',        // author 邮箱不合规时的默认替换邮箱
-      themeColor: '#4F46E5',
+      // 界面主题 id（见 src/themes.js）：默认玻璃拟态
+      themeId: 'glassmorphism',
+      // 界面字体：uiFontFamily 为空表示跟随系统/主题字体；uiFontSize 单位为 px
+      uiFontFamily: '',
+      uiFontSize: 14,
       // 多分支冲突 AI 并行处理的最大并发数（1-4），默认 2 以免触发接口限流
       aiConflictConcurrency: 2,
     }
@@ -346,29 +350,12 @@ async function checkGitRepository(dirPath) {
 }
 
 // 获取项目信息
-async function getProjectInfo(projectPath) {
-  const git = simpleGit(projectPath, {
-    config: [],
-    timeout: {
-      block: 60000,
-    },
-    spawnOptions: {
-      env: {
-        ...process.env,
-        GIT_TERMINAL_PROMPT: '0',
-        GIT_ASKPASS: '',
-      }
-    }
-  });
-  const remotes = await git.getRemotes(true);
-  const branchSummary = await git.branchLocal();
-  
+// 只返回渲染进程真正会用的字段（名称 / 路径）：原先这里还会执行
+// `git remote -v` 与 `git branch`，但结果没有任何使用方，纯属打开项目时的额外开销。
+function getProjectInfo(projectPath) {
   return {
     name: path.basename(projectPath),
     path: projectPath,
-    currentBranch: branchSummary.current,
-    branches: branchSummary.all,
-    remotes: remotes
   };
 }
 
@@ -384,7 +371,13 @@ function setupIpcHandlers() {
   const getProjectPath = () => currentProjectPath;
 
   // 注册各模块 IPC handlers
-  registerGitHandlers(ipcMain, { getGit, getProjectPath, getGitAt });
+  registerGitHandlers(ipcMain, {
+    getGit,
+    getProjectPath,
+    getGitAt,
+    // 首屏聚合接口会顺带返回设置，避免渲染进程再多一次 IPC
+    getSettings: () => store.get('settings') || {},
+  });
   registerGitVersionHandlers(ipcMain, { getGit, getProjectPath, getGitAt });
   registerGitLabHandlers(ipcMain, { getGit, getProjectPath });
   registerSystemHandlers(ipcMain, {

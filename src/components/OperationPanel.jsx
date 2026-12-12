@@ -33,6 +33,8 @@ const OperationPanel = ({
   customBranchInputs,
   setCustomBranchInputs,
   branches,
+  // 分支列表按需加载：首屏不请求，切换到「指定分支合并」或聚焦输入框时再取
+  onRequireBranches,
   settings,
   loading,
   handleCherryPickAndPush,
@@ -60,6 +62,7 @@ const OperationPanel = ({
               setSelectedTargetBranches([]);
               if (e.target.value === 'custom') {
                 setCustomBranchInputs(['']);
+                onRequireBranches?.();
               }
             }}
             className="merge-type-radio-group"
@@ -83,6 +86,7 @@ const OperationPanel = ({
                     className="custom-branch-autocomplete"
                     placeholder="输入分支名搜索..."
                     value={value}
+                    onFocus={() => onRequireBranches?.()}
                     options={searchBranches(branches, value)
                       .slice(0, 20)
                       .map(({ branch, ranges }) => ({

@@ -7,9 +7,10 @@
   font-weight: 600;
 }
 
-/* 深色背景（如项目卡片标题）上保持可读 */
-.project-card-name .fuzzy-match,
-.picker-project-card-name .fuzzy-match,
+/* 深色主题的工作区行上保持可读 */
+[data-theme='aurora'] .workspace-row .fuzzy-match,
+[data-theme='terminal'] .workspace-row .fuzzy-match,
+[data-theme='pixel'] .workspace-row .fuzzy-match,
 .branch-item-name .fuzzy-match {
   background: #ffe58f;
   color: #262626;

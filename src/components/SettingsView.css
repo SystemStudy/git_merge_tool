@@ -1,0 +1,81 @@
+/* 应用设置：画布视图 */
+.settings-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 20px 22px;
+  overflow: hidden;
+}
+
+.settings-view-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--app-border);
+  flex-shrink: 0;
+}
+
+.settings-view-icon {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: var(--app-accent-soft);
+  color: var(--app-accent);
+  font-size: 17px;
+}
+
+.settings-view-heading {
+  min-width: 0;
+}
+
+.settings-view-title {
+  margin: 0;
+  font-size: calc(var(--app-font-size) + 2px);
+  font-weight: 600;
+  color: var(--app-text);
+  line-height: 1.4;
+}
+
+.settings-view-desc {
+  margin: 4px 0 0;
+  font-size: calc(var(--app-font-size) - 2px);
+  line-height: 1.7;
+  color: var(--app-text-secondary);
+}
+
+.settings-view-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-top: 18px;
+  padding-right: 4px;
+}
+
+/* 底部操作：保存 + 关闭 */
+.settings-form-actions {
+  margin-bottom: 0 !important;
+}
+
+/* 界面字体：下拉 + 刷新按钮并排 */
+.settings-font-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 360px;
+  max-width: 100%;
+}
+
+.settings-form-actions-row {
+  display: flex;
+  gap: 12px;
+}
+
+.settings-form-action-btn {
+  flex: 1;
+}

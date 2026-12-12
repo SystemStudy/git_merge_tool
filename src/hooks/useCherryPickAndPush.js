@@ -2,7 +2,8 @@
  * 遴选推送操作 hook - 从 MainWorkspace.js 中抽取 handleCherryPickAndPush
  * 包含 cherry-pick + push + 冲突分支回补三个阶段
  */
-import { message } from 'antd';
+import { message } from '../utils/feedback';
+
 import { normalizeVersion } from '../utils/versionBaseline';
 import { runCherryPickLoop } from './useCherryPickLoop';
 import { validateCustomBranches, ensureAuthorEmailCompliance, promptConflictStrategy, resolveBranchTargetForBranch, stashUncommittedChangesIfNeeded } from '../utils/workspaceHelpers';
@@ -52,6 +53,8 @@ export const useCherryPickAndPush = ({
   aiBranchResultRef,
   // 用户取消整批 AI 处理时置位，worker 据此停止领取剩余分支
   aiCancelRef,
+  // 任务结束回调：把结果上报给左侧工作区状态灯
+  onTaskResult,
 }) => {
   const handleCherryPickAndPush = async () => {
     if (selectedCommits.length === 0) {
@@ -955,7 +958,15 @@ export const useCherryPickAndPush = ({
         results: results
       });
 
-      if (results.every(r => r.success)) {
+      const allSucceeded = results.every(r => r.success);
+      onTaskResult?.(
+        allSucceeded,
+        allSucceeded
+          ? `已遴选推送到 ${results.length} 个分支`
+          : `成功 ${results.filter(r => r.success).length} 个，失败 ${results.filter(r => !r.success).length} 个`
+      );
+
+      if (allSucceeded) {
         message.success('遴选推送完成！');
       } else {
         message.warning('部分推送失败，请查看详情');
@@ -966,6 +977,7 @@ export const useCherryPickAndPush = ({
     } catch (error) {
       const errorTimestamp = new Date().toISOString();
       console.error(`[${errorTimestamp}] [handleCherryPickAndPush] 遴选推送失败:`, error);
+      onTaskResult?.(false, `遴选推送失败: ${error.message}`);
       message.error('遴选推送失败: ' + error.message);
       setCherryPickProgress(prev => ({
         ...prev,

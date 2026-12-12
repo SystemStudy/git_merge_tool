@@ -90,4 +90,51 @@ module.exports = function registerGitLabHandlers(ipcMain) {
       return { success: false, error: error.response?.data?.message || error.message };
     }
   });
+
+  // 查询单个合并请求（批量通过对每个链接判断是否可合并）
+  // projectPath 为 URL 中的项目路径，如 mk-group/v5/.../sys-lbpm
+  ipcMain.handle('gitlab-get-merge-request', async (event, serverUrl, token, projectPath, iid) => {
+    try {
+      const encodedPath = encodeURIComponent(projectPath);
+      const response = await axios.get(
+        `${serverUrl}/api/v4/projects/${encodedPath}/merge_requests/${iid}`,
+        {
+          headers: { 'PRIVATE-TOKEN': token },
+          timeout: 30000
+        }
+      );
+      return { success: true, mergeRequest: response.data };
+    } catch (error) {
+      console.error('[gitlab-get-merge-request] 错误:', error.response?.data || error.message);
+      return {
+        success: false,
+        status: error.response?.status,
+        error: error.response?.data?.message || error.response?.data?.error || error.message
+      };
+    }
+  });
+
+  // 同意合并单个合并请求（PUT /merge_requests/:iid/merge）
+  ipcMain.handle('gitlab-merge-merge-request', async (event, serverUrl, token, projectPath, iid) => {
+    try {
+      const encodedPath = encodeURIComponent(projectPath);
+      const response = await axios.put(
+        `${serverUrl}/api/v4/projects/${encodedPath}/merge_requests/${iid}/merge`,
+        {},
+        {
+          headers: { 'PRIVATE-TOKEN': token },
+          timeout: 60000
+        }
+      );
+      return { success: true, mergeRequest: response.data };
+    } catch (error) {
+      const data = error.response?.data || {};
+      console.error('[gitlab-merge-merge-request] 错误:', data || error.message);
+      return {
+        success: false,
+        status: error.response?.status,
+        error: data.message || data.error || error.message
+      };
+    }
+  });
 };
