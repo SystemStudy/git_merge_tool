@@ -62,7 +62,18 @@ export const showModuleNameDialog = async (branchName) => {
   return await new Promise((resolve) => {
     let inputValue = '';
 
-    const { destroy } = modal.confirm({
+    // 统一收口：自定义 footer 按钮 / ESC / 关闭图标等任何关闭路径都恰好 resolve 一次，
+    // 否则 applyVersionJsonAndSquash 的 await 永久挂起、调用方流程卡死。
+    let settled = false;
+    let instance = null;
+    const settle = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+      instance?.destroy();
+    };
+
+    instance = modal.confirm({
       title: '缺少 version.json',
       width: 560,
       bodyStyle: { padding: '20px 24px' },
@@ -81,7 +92,7 @@ export const showModuleNameDialog = async (branchName) => {
       ),
       footer: (
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
-          <Button onClick={() => { destroy(); resolve(null); }}>
+          <Button onClick={() => settle(null)}>
             跳过写入
           </Button>
           <Button type="primary" onClick={() => {
@@ -90,15 +101,16 @@ export const showModuleNameDialog = async (branchName) => {
               message.error('请输入模块名');
               return;
             }
-            destroy();
-            resolve(name);
+            settle(name);
           }}>
             确认
           </Button>
         </div>
       ),
       closable: false,
-      maskClosable: false
+      maskClosable: false,
+      keyboard: false,
+      onCancel: () => settle(null)
     });
   });
 };

@@ -1,9 +1,61 @@
 /**
  * GitLab 相关 IPC handlers
+ *
+ * 安全约束（重点）：
+ * 渲染进程传入的 serverUrl / token 均不可信 —— 例如批量通过 MR 时，
+ * 地址来自用户粘贴的链接 origin，若不校验就可能把 GitLab token 发往任意主机。
+ * 因此除「用户主动配置的令牌测试」(gitlab-test-token) 外，所有请求都必须先经过
+ * resolveGitlabAuth 校验：
+ *   1) 服务器地址必须是设置中 gitlabServerUrl 的同 origin
+ *      （协议 + 主机 + 端口，忽略大小写与尾部斜杠），不一致或配置为空直接抛错；
+ *   2) token 优先使用主进程设置里的 gitlabAccessToken，未保存时才回退渲染层传入值。
+ * handler 保留原有 try/catch 风格：异常统一转成 { success: false, error } 返回渲染层，
+ * 不会向后端发起任何携带 token 的请求。
  */
 const axios = require('axios');
 
-module.exports = function registerGitLabHandlers(ipcMain) {
+/** 判断两个地址是否同 origin（协议 + 主机 + 端口），无效 URL 视为不同源 */
+function isSameOrigin(a, b) {
+  try {
+    return new URL(a).origin.toLowerCase() === new URL(b).origin.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+module.exports = function registerGitLabHandlers(ipcMain, { getGit, getProjectPath, getSettings } = {}) {
+  // 统一读取设置：注册时未注入 getSettings 或读取失败时按空配置处理（非测试接口会被拒绝）
+  const readSettings = () => {
+    try {
+      return (typeof getSettings === 'function' ? getSettings() : null) || {};
+    } catch {
+      return {};
+    }
+  };
+
+  /**
+   * 校验并解析 GitLab 认证信息（安全约束见文件头注释）。
+   * @param {string} rendererServerUrl 渲染进程传入的服务器地址
+   * @param {string} rendererToken 渲染进程传入的 token（仅在设置中没有 token 时兜底）
+   * @returns {{ serverUrl: string, token: string }}
+   */
+  function resolveGitlabAuth(rendererServerUrl, rendererToken) {
+    const settings = readSettings();
+    const configuredUrl = String(settings.gitlabServerUrl || '').trim();
+    const token = String(settings.gitlabAccessToken || rendererToken || '').trim();
+    const target = String(rendererServerUrl || configuredUrl || '').trim();
+
+    // 配置为空、目标地址为空、或渲染层地址与配置不同源 → 拒绝请求（不发送 token）
+    if (!configuredUrl || !target || !isSameOrigin(target, configuredUrl)) {
+      throw new Error('GitLab 服务器地址与配置不一致，已拒绝请求，请检查应用设置');
+    }
+
+    // 统一用「设置里的地址」发请求（去掉尾部斜杠），不跟随渲染层指定的其它主机
+    return { serverUrl: configuredUrl.replace(/\/+$/, ''), token };
+  }
+
+  // 例外：这是用户在设置里主动触发的令牌有效性测试，允许直接使用渲染层传入的
+  // serverUrl / token（不强制与已保存配置一致），保持原有行为。
   ipcMain.handle('gitlab-test-token', async (event, serverUrl, token) => {
     try {
       const response = await axios.get(`${serverUrl}/api/v4/user`, {
@@ -29,9 +81,11 @@ module.exports = function registerGitLabHandlers(ipcMain) {
 
   ipcMain.handle('gitlab-get-project-id', async (event, serverUrl, token, projectPath) => {
     try {
+      // 校验服务器地址与 token（不一致直接抛错，由下面 catch 转成 { success: false, error }）
+      const auth = resolveGitlabAuth(serverUrl, token);
       const encodedPath = encodeURIComponent(projectPath);
-      const response = await axios.get(`${serverUrl}/api/v4/projects/${encodedPath}`, {
-        headers: { 'PRIVATE-TOKEN': token },
+      const response = await axios.get(`${auth.serverUrl}/api/v4/projects/${encodedPath}`, {
+        headers: { 'PRIVATE-TOKEN': auth.token },
         timeout: 10000
       });
       return { success: true, projectId: response.data.id };
@@ -43,6 +97,8 @@ module.exports = function registerGitLabHandlers(ipcMain) {
 
   ipcMain.handle('gitlab-get-merge-requests', async (event, serverUrl, token, projectId, sourceBranch, targetBranch) => {
     try {
+      // 校验服务器地址与 token（不一致直接抛错，由下面 catch 转成 { success: false, error }）
+      const auth = resolveGitlabAuth(serverUrl, token);
       // 查询该源分支（+目标分支）当前处于打开状态(opened)的合并请求。
       // GitLab 限制同一 source_branch+target_branch 仅允许一个 opened MR，
       // 因此存在 opened MR 即意味着再次创建会失败，需要复用而跳过创建。
@@ -51,9 +107,9 @@ module.exports = function registerGitLabHandlers(ipcMain) {
       if (sourceBranch) params.source_branch = sourceBranch;
       if (targetBranch) params.target_branch = targetBranch;
       const response = await axios.get(
-        `${serverUrl}/api/v4/projects/${projectId}/merge_requests`,
+        `${auth.serverUrl}/api/v4/projects/${projectId}/merge_requests`,
         {
-          headers: { 'PRIVATE-TOKEN': token },
+          headers: { 'PRIVATE-TOKEN': auth.token },
           params,
           timeout: 30000
         }
@@ -68,9 +124,11 @@ module.exports = function registerGitLabHandlers(ipcMain) {
 
   ipcMain.handle('gitlab-create-merge-request', async (event, serverUrl, token, projectId, sourceBranch, targetBranch, title, description, removeSourceBranch = true) => {
     try {
+      // 校验服务器地址与 token（不一致直接抛错，由下面 catch 转成 { success: false, error }）
+      const auth = resolveGitlabAuth(serverUrl, token);
       // projectId 可以是数字 ID 或 URL 编码的项目路径
       const response = await axios.post(
-        `${serverUrl}/api/v4/projects/${projectId}/merge_requests`,
+        `${auth.serverUrl}/api/v4/projects/${projectId}/merge_requests`,
         {
           source_branch: sourceBranch,
           target_branch: targetBranch,
@@ -79,7 +137,7 @@ module.exports = function registerGitLabHandlers(ipcMain) {
           remove_source_branch: removeSourceBranch
         },
         {
-          headers: { 'PRIVATE-TOKEN': token },
+          headers: { 'PRIVATE-TOKEN': auth.token },
           timeout: 30000
         }
       );
@@ -95,11 +153,13 @@ module.exports = function registerGitLabHandlers(ipcMain) {
   // projectPath 为 URL 中的项目路径，如 mk-group/v5/.../sys-lbpm
   ipcMain.handle('gitlab-get-merge-request', async (event, serverUrl, token, projectPath, iid) => {
     try {
+      // 校验服务器地址与 token（不一致直接抛错，由下面 catch 转成 { success: false, error }）
+      const auth = resolveGitlabAuth(serverUrl, token);
       const encodedPath = encodeURIComponent(projectPath);
       const response = await axios.get(
-        `${serverUrl}/api/v4/projects/${encodedPath}/merge_requests/${iid}`,
+        `${auth.serverUrl}/api/v4/projects/${encodedPath}/merge_requests/${iid}`,
         {
-          headers: { 'PRIVATE-TOKEN': token },
+          headers: { 'PRIVATE-TOKEN': auth.token },
           timeout: 30000
         }
       );
@@ -117,12 +177,14 @@ module.exports = function registerGitLabHandlers(ipcMain) {
   // 同意合并单个合并请求（PUT /merge_requests/:iid/merge）
   ipcMain.handle('gitlab-merge-merge-request', async (event, serverUrl, token, projectPath, iid) => {
     try {
+      // 校验服务器地址与 token（不一致直接抛错，由下面 catch 转成 { success: false, error }）
+      const auth = resolveGitlabAuth(serverUrl, token);
       const encodedPath = encodeURIComponent(projectPath);
       const response = await axios.put(
-        `${serverUrl}/api/v4/projects/${encodedPath}/merge_requests/${iid}/merge`,
+        `${auth.serverUrl}/api/v4/projects/${encodedPath}/merge_requests/${iid}/merge`,
         {},
         {
-          headers: { 'PRIVATE-TOKEN': token },
+          headers: { 'PRIVATE-TOKEN': auth.token },
           timeout: 60000
         }
       );

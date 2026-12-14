@@ -297,20 +297,41 @@
   background: var(--app-scroll-thumb-hover);
 }
 
-/* 自定义分支输入区域 */
-.custom-branches-input-list {
+/* 指定分支合并：目标仓库 + 目标分支（分支只来自所选仓库） */
+.custom-target-section {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
-.custom-branch-input-row {
+.target-select-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
-.custom-branch-autocomplete {
+.target-select-row .section-label {
+  margin-bottom: 0;
+  flex-shrink: 0;
+}
+
+.target-remote-select {
+  width: 260px;
+  max-width: 100%;
+}
+
+.target-branch-select {
   flex: 1;
-  min-width: 200px;
+  min-width: 280px;
+  max-width: 100%;
+}
+
+.target-select-hint {
+  font-size: calc(var(--app-font-size) - 1px);
+  color: var(--app-text-tertiary);
+}
+
+.target-select-hint.is-error {
+  color: #cf1322;
 }

@@ -37,6 +37,7 @@ const CommitListPanel = ({
   commitsListRef,
   onClearSelection,
   onSquashCommits,
+  remoteRefreshing,
 }) => {
   return (
     <div className="commits-section">
@@ -87,9 +88,12 @@ const CommitListPanel = ({
           >
             清空
           </Button>
+          {/* 点击后先探测远程是否有更新：无更新弹窗提示，有更新才 fetch；
+              探测与同步期间只在本按钮上显示 loading */}
           <Button
             icon={<ReloadOutlined />}
             onClick={handleRefreshRemote}
+            loading={remoteRefreshing}
           >
             刷新远程提交记录
           </Button>

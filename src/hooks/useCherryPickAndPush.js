@@ -6,10 +6,10 @@ import { message } from '../utils/feedback';
 
 import { normalizeVersion } from '../utils/versionBaseline';
 import { runCherryPickLoop } from './useCherryPickLoop';
-import { validateCustomBranches, ensureAuthorEmailCompliance, promptConflictStrategy, resolveBranchTargetForBranch, stashUncommittedChangesIfNeeded } from '../utils/workspaceHelpers';
+import { ensureAuthorEmailCompliance, promptConflictStrategy, resolveTargetForBranch, stashUncommittedChangesIfNeeded, restoreStashedChanges } from '../utils/workspaceHelpers';
 
-// 提测 / Bug提测的目标分支业务上必定存在于 origin，固定推送到 origin 的同名分支，不弹窗。
-// custom（指定分支）模式会按 upstream / 远程跟踪引用识别所属远程仓库。
+// 提测 / Bug提测的目标分支业务上必定存在于 origin，固定推送到 origin 的同名分支。
+// custom（指定分支合并）的目标分支由界面选择的目标仓库提供，推送到该仓库的同名分支。
 const PUSH_REMOTE = 'origin';
 
 /**
@@ -27,6 +27,7 @@ export const useCherryPickAndPush = ({
   selectedCommits,
   selectedTargetBranches,
   mergeType,
+  targetRemote,
   currentBranch,
   currentUser,
   viewBranch,
@@ -62,24 +63,19 @@ export const useCherryPickAndPush = ({
       return;
     }
     if (selectedTargetBranches.length === 0) {
-      message.warning(mergeType === 'custom' ? '请输入至少一个目标分支' : '请选择目标分支');
+      message.warning('请选择目标分支');
+      return;
+    }
+    // 指定分支合并：推送目标 = 界面选中的目标仓库 + 该仓库上的目标分支
+    if (mergeType === 'custom' && !targetRemote) {
+      message.warning('请先选择目标仓库');
       return;
     }
 
     setLoading(true);
 
-    // custom 模式：验证分支是否存在
-    let effectiveBranches = selectedTargetBranches;
-    if (mergeType === 'custom') {
-      const { valid, invalid } = await validateCustomBranches(selectedTargetBranches);
-      invalid.forEach(b => message.warning(`分支 "${b}" 不存在，已跳过`));
-      if (valid.length === 0) {
-        message.error('没有有效的目标分支，操作终止');
-        setLoading(false);
-        return;
-      }
-      effectiveBranches = valid;
-    }
+    // 目标分支都来自目标仓库的分支列表，无需再逐个校验
+    const effectiveBranches = selectedTargetBranches;
 
     const timestamp = new Date().toISOString();
     console.log(`[${timestamp}] [handleCherryPickAndPush] 开始遴选推送`);
@@ -100,11 +96,13 @@ export const useCherryPickAndPush = ({
 
     // 存储成功 cherry-pick 的分支，用于第二阶段推送
     const cherryPickedBranches = [];
-    // 目标分支 -> 推送目标（custom 模式按分支识别，提测/Bug提测固定 origin）
-    const branchPushTargets = new Map();
     const originalBranch = currentBranch;
-    // 是否成功自动 stash，用于结束时精确恢复（stash 失败时不会误 pop）
-    let stashed = false;
+    // 本次自动创建的 stash 引用，用于结束时精确恢复（为空表示没有需要恢复的 stash）
+    let stashRef = null;
+    // 目标分支的推送目标：custom 为界面选中的目标仓库，其它类型固定 origin
+    const targetForBranch = (branch) => resolveTargetForBranch({ mergeType, targetRemote, targetBranch: branch });
+    // 「是否有新提交」的比较基准仓库
+    const compareRemote = (mergeType === 'custom' && targetRemote) || PUSH_REMOTE;
 
     try {
 
@@ -114,7 +112,7 @@ export const useCherryPickAndPush = ({
       if (!stashResult.ok) {
         return;
       }
-      stashed = stashResult.stashed;
+      stashRef = stashResult.stashRef || null;
 
       setCherryPickProgress({
         visible: true,
@@ -134,7 +132,7 @@ export const useCherryPickAndPush = ({
       const deferConflictBranches = effectiveBranches.length > 1;
 
       // 被跳过、待统一处理的冲突分支
-      // { targetBranch, pushTarget, beforePickSha, targetVersion, conflict: { sha, conflictedFiles } }
+      // { targetBranch, beforePickSha, targetVersion, conflict: { sha, conflictedFiles } }
       const deferredBranches = [];
 
       // 推送单个分支（checkout + push + 记录结果），供第二阶段与第三阶段复用
@@ -144,8 +142,8 @@ export const useCherryPickAndPush = ({
           // 切换到目标分支
           await window.electronAPI.git.checkout(targetBranch);
 
-          // 推送到第一阶段解析出的推送目标（custom 可能是 origin 之外的远程仓库）
-          const pushTarget = branchPushTargets.get(targetBranch) || { remote: PUSH_REMOTE, remoteBranch: targetBranch };
+          // 推送到目标仓库的同名分支（custom 为界面选中的仓库，其它类型固定 origin）
+          const pushTarget = targetForBranch(targetBranch);
           await window.electronAPI.git.push(targetBranch, pushTarget.remote, pushTarget.remoteBranch);
 
           results.push({
@@ -215,6 +213,7 @@ export const useCherryPickAndPush = ({
           targetVersion: item.targetVersion,
           // 沿用第一阶段遴选前的 HEAD，保证 squash 覆盖两轮的全部提交
           beforePickSha: item.beforePickSha,
+          remote: compareRemote,
           // 跳过第一阶段已处理的提交：重复 cherry-pick 已应用的旧提交时，
           // 补丁上下文可能已被后续提交改变，会误报冲突而不是被识别为 empty
           skipHashes: item.conflict.processedHashes,
@@ -286,26 +285,9 @@ export const useCherryPickAndPush = ({
           status: `Cherry-pick ${currentOp}/${totalOperations}: ${targetBranch}`
         }));
 
-        // 解析该目标分支的推送目标：
-        // - 提测 / Bug提测：业务上目标分支必定在 origin，固定 origin + 同名分支，不弹窗；
-        // - custom（指定分支）：按 upstream → 远程跟踪引用识别所属远程仓库
-        //   （Fork 拉取的分支由 Git 写入 upstream，即使本地分支名与远程分支名不一致也能识别），
-        //   多个远程仓库都有同名分支时弹窗让用户选一次，识别不到则回退 origin。
-        let pushTarget = { remote: PUSH_REMOTE, remoteBranch: targetBranch };
-        if (mergeType === 'custom') {
-          const resolvedTarget = await resolveBranchTargetForBranch(targetBranch, 'handleCherryPickAndPush');
-          if (!resolvedTarget) {
-            console.warn(`[handleCherryPickAndPush] 跳过目标分支 ${targetBranch}: 未选择远程仓库`);
-            results.push({ success: false, targetBranch, error: '已跳过：未选择远程仓库' });
-            setCherryPickProgress(prev => ({
-              ...prev,
-              current: currentOp,
-              results: [...results]
-            }));
-            continue;
-          }
-          pushTarget = resolvedTarget;
-        }
+        // 推送目标：提测 / Bug提测固定在 origin；
+        // custom（指定分支合并）使用界面上选中的目标仓库，分支名与远程分支名一致。
+        const pushTarget = targetForBranch(targetBranch);
 
         setCherryPickProgress(prev => ({
           ...prev,
@@ -328,7 +310,6 @@ export const useCherryPickAndPush = ({
           }));
           continue;
         }
-        branchPushTargets.set(targetBranch, pushTarget);
         console.log(`[${opTimestamp}] [handleCherryPickAndPush] 目标分支 ${targetBranch} 将推送到 ${pushTarget.remote}/${pushTarget.remoteBranch}`);
 
         // 读取目标分支的 pom 版本，用于跨版本替换方向判定（比全局配置匹配更可靠）
@@ -359,6 +340,7 @@ export const useCherryPickAndPush = ({
           sourceVersion,
           targetVersion,
           beforePickSha,
+          remote: pushTarget.remote,
           onBranchSuccess: async () => {
             // 有实际合并内容，记录该分支用于后续推送
             cherryPickedBranches.push(targetBranch);
@@ -385,7 +367,6 @@ export const useCherryPickAndPush = ({
           message.warning(`分支 ${targetBranch} 遴选冲突，已跳过，稍后统一处理`);
           deferredBranches.push({
             targetBranch,
-            pushTarget,
             beforePickSha,
             targetVersion,
             conflict: loopResult.deferredConflict,
@@ -594,6 +575,25 @@ export const useCherryPickAndPush = ({
 
             const aiItems = [];
             let branchSucceeded = false;
+
+            // 用户已取消整批 AI 处理：不再启动该分支的 AI 处理。
+            // worker 领取分支前会检查一次，这里覆盖「创建临时工作区期间才点取消」的竞态；
+            // 已创建的工作区交给整批结束后的统一收尾清理。
+            if (aiCancelRef?.current) {
+              updateBranchState(targetBranch, { status: 'failed', finished: true, error: '已取消' });
+              return {
+                branch: targetBranch,
+                items: [],
+                cancelled: true,
+                failed: false,
+                beforePickSha: item.beforePickSha,
+                targetVersion: item.targetVersion,
+                headSha: null,
+                worktreePath: worktree.path,
+                error: '已取消',
+              };
+            }
+
             try {
               const loopResult = await runCherryPickLoop({
                 commitsToCherryPick,
@@ -609,6 +609,7 @@ export const useCherryPickAndPush = ({
                 targetVersion: item.targetVersion,
                 // 沿用第一阶段遴选前的 HEAD，保证 squash 覆盖两轮的全部提交
                 beforePickSha: item.beforePickSha,
+                remote: compareRemote,
                 // 跳过第一阶段已处理的提交，避免重复应用导致误报冲突
                 skipHashes: item.conflict.processedHashes,
                 onBranchSuccess: async () => { branchSucceeded = true; },
@@ -640,6 +641,27 @@ export const useCherryPickAndPush = ({
                 aiPrompt: settings?.aiConflictPrompt || '',
               });
 
+              // 取消状态必须真实阻断：headless 模式下不弹任何交互窗口，runCherryPickLoop 里的
+              // aborted 分支实际不可达，用户取消只会通过 aiCancelRef 表达。这里若不显式判断，
+              // 被取消的在跑分支会按 failed 进入第二轮（checkout + resetHard 重跑并推送），取消形同无效。
+              if (aiCancelRef?.current) {
+                console.log(`[${new Date().toISOString()}] [handleCherryPickAndPush] ${targetBranch} 已被用户取消，标记为取消并跳过后续推送/重试`);
+                updateBranchState(targetBranch, { status: 'failed', finished: true, error: '已取消' });
+                return {
+                  branch: targetBranch,
+                  items: aiItems,
+                  cancelled: true,
+                  failed: false,
+                  beforePickSha: item.beforePickSha,
+                  targetVersion: item.targetVersion,
+                  headSha: null,
+                  worktreePath: worktree.path,
+                  error: '已取消',
+                };
+              }
+
+              // 兜底：headless 模式下不弹交互窗口，下面的 aborted 分支实际上不可达，
+              // 这里保留只是为了未来若放开交互时的安全防护；用户取消已在上方按 aiCancelRef 拦住。
               if (loopResult.aborted) {
                 updateBranchState(targetBranch, { status: 'failed', finished: true, error: '操作已终止' });
                 return {
@@ -768,6 +790,12 @@ export const useCherryPickAndPush = ({
           await Promise.all(workers);
           setAiResolving(false);
 
+          // 用户点了「取消全部」：取消状态必须真实阻断后续流程。
+          // 之前只依赖 headless 模式下不可达的 loopResult.aborted，被取消的在跑分支会按 failed
+          // 进入第二轮（checkout + resetHard 重跑并推送），取消等于无效。
+          // 这里跳过复核弹窗、推送与第二轮重试，未处理分支统一标记为取消。
+          const cancelledByUser = Boolean(aiCancelRef?.current);
+
           // 被取消而未进入处理的分支补一条记录：用户主动取消的是「跳过」，不算失败，
           // 因此不进第二轮重试，只在结果中如实标记
           for (let i = 0; i < aiRecords.length; i += 1) {
@@ -787,7 +815,31 @@ export const useCherryPickAndPush = ({
             }
           }
 
-          if (aiRecords.filter(Boolean).length > 0) {
+          if (cancelledByUser) {
+            // 取消后不弹复核弹窗、不推送、不做第二轮 resetHard 重跑；
+            // 所有未完成分支按「已取消」记录结果，并清理各自的临时工作区。
+            console.log(`[${new Date().toISOString()}] [handleCherryPickAndPush] 用户已取消 AI 处理，跳过复核与第二轮重试: ${deferredBranches.map(item => item.targetBranch).join(', ')}`);
+            setAiResolve(prev => ({ ...prev, visible: false }));
+            setCherryPickProgress(prev => ({
+              ...prev,
+              status: 'AI 处理已取消，跳过剩余冲突分支'
+            }));
+            for (const record of aiRecords.filter(Boolean)) {
+              results.push({
+                success: false,
+                targetBranch: record.branch,
+                error: '已取消（未处理该分支）',
+                skipped: true,
+              });
+              if (record.worktreePath) {
+                const removed = await window.electronAPI.git.removeWorktree({ path: record.worktreePath });
+                if (!removed?.success) {
+                  console.warn(`[handleCherryPickAndPush] 清理临时工作区失败: ${record.worktreePath} ${removed?.error || ''}`);
+                }
+              }
+            }
+            console.log(`[${new Date().toISOString()}] [handleCherryPickAndPush] 已按取消结束冲突分支处理，未推送/未重跑任何分支`);
+          } else if (aiRecords.filter(Boolean).length > 0) {
             // 整批 AI 处理结束：关闭全程复用的那个进度弹窗，改为展示分组处理结果
             setAiResolve(prev => ({ ...prev, visible: false }));
 
@@ -832,7 +884,7 @@ export const useCherryPickAndPush = ({
                     : '无需推送',
                 });
               } else {
-                const pushTarget = branchPushTargets.get(record.branch) || { remote: PUSH_REMOTE, remoteBranch: record.branch };
+                const pushTarget = targetForBranch(record.branch);
                 const pushRes = await window.electronAPI.git.pushRef({
                   sha: record.headSha,
                   remote: pushTarget.remote,
@@ -907,6 +959,7 @@ export const useCherryPickAndPush = ({
                 sourceVersion,
                 targetVersion: record.targetVersion,
                 beforePickSha: beforeRetrySha,
+                remote: compareRemote,
                 onBranchSuccess: async () => {
                   retrySucceeded = true;
                 },
@@ -998,18 +1051,14 @@ export const useCherryPickAndPush = ({
 
       setLoading(false);
 
-      // 如果之前自动 stash 了未提交的更改，现在恢复
-      if (stashed) {
-        console.log(`[${new Date().toISOString()}] [handleCherryPickAndPush] 恢复之前 stash 的更改`);
-        try {
-          await window.electronAPI.git.stashPop();
-          message.info('已恢复之前暂存的更改');
-        } catch (error) {
-          console.error(`[${new Date().toISOString()}] [handleCherryPickAndPush] 恢复 stash 失败:`, error);
-          message.warning('恢复暂存的更改失败，请手动处理');
-        }
+      // 如果之前自动 stash 了未提交的更改，现在精确恢复（传入创建时的 stashRef，
+      // 主进程会校验 refs/stash 仍是该引用，避免误 pop 用户在操作期间新建的 stash）
+      if (stashRef) {
+        console.log(`[${new Date().toISOString()}] [handleCherryPickAndPush] 恢复之前 stash 的更改: ${stashRef}`);
+        await restoreStashedChanges(stashRef);
+        stashRef = null;
       }
-      
+
       await loadCurrentBranch();
       await loadCommits(viewBranch, true, false);
     }

@@ -250,15 +250,19 @@ export const showVersionJsonDialog = async (selectedCommitsData) => {
   const { issue, desc } = extractIssueAndDesc(selectedCommitsData);
 
   return await new Promise((resolve) => {
-    let resolved = false;
-    const finish = (value) => {
-      if (resolved) return;
-      resolved = true;
-      destroy();
+    // 统一收口：表单内「不需要 / 确认」按钮、ESC、关闭图标等任何关闭路径都恰好 resolve 一次，
+    // 否则调用方 useCreateMergeBranch 的 await 会永久挂起、loading 不复位。
+    // 取消值固定为 null（调用方用 !versionJsonData 判断用户取消）。
+    let settled = false;
+    let instance = null;
+    const settle = (value) => {
+      if (settled) return;
+      settled = true;
       resolve(value);
+      instance?.destroy();
     };
 
-    const { destroy } = modal.confirm({
+    instance = modal.confirm({
       title: '补充 version.json 内容',
       width: 640,
       icon: null,
@@ -267,13 +271,15 @@ export const showVersionJsonDialog = async (selectedCommitsData) => {
         <VersionJsonForm
           defaultIssue={issue}
           defaultDesc={desc}
-          onSkip={() => finish(null)}
-          onConfirm={(data) => finish(data)}
+          onSkip={() => settle(null)}
+          onConfirm={(data) => settle(data)}
         />
       ),
       footer: null,
       closable: false,
-      maskClosable: false
+      maskClosable: false,
+      keyboard: false,
+      onCancel: () => settle(null)
     });
   });
 };

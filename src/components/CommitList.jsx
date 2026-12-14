@@ -46,6 +46,8 @@ export const CommitItem = memo(({ commit, isSelected, onToggle }) => {
         checked={isSelected}
         style={{ marginRight: '12px' }}
         onChange={handleClick}
+        // 复选框在行内：阻止冒泡，避免一次点击同时触发行 onClick 与 onChange（双触发）
+        onClick={(event) => event.stopPropagation()}
       />
       <Tooltip title={commit.hash}>
         <code className="commit-hash" style={{ 
@@ -91,90 +93,3 @@ export const CommitItem = memo(({ commit, isSelected, onToggle }) => {
     </div>
   );
 });
-
-// 虚拟列表渲染行
-export const CommitRow = ({ index, style, data }) => {
-  const isDataReady = data && data.commits && data.selectedCommitsRef && data.toggleCommitSelection;
-  
-  const { commits = [], selectedCommitsRef = { current: new Set() }, toggleCommitSelection = () => {} } = data || {};
-  const commit = isDataReady ? commits[index] : null;
-  
-  const isSelected = commit && Boolean(selectedCommitsRef.current?.has(commit.hash));
-  
-  const handleClick = useCallback(() => {
-    if (isDataReady && toggleCommitSelection && commit?.hash) {
-      toggleCommitSelection(commit.hash);
-    }
-  }, [isDataReady, commit?.hash, toggleCommitSelection]);
-  
-  if (!isDataReady || !commit) {
-    return <div style={style}>加载中...</div>;
-  }
-  
-  return (
-    <div
-      style={{
-        ...style,
-        display: 'flex',
-        alignItems: 'center',
-        padding: '8px 12px',
-        borderBottom: '1px solid var(--app-border)',
-        cursor: 'pointer',
-        userSelect: 'none',
-        backgroundColor: isSelected ? 'var(--app-accent-soft)' : 'transparent'
-      }}
-      onClick={handleClick}
-      onMouseEnter={(e) => {
-        if (!isSelected) {
-          e.currentTarget.style.backgroundColor = 'var(--app-hover-bg)';
-        }
-      }}
-      onMouseLeave={(e) => {
-        e.currentTarget.style.backgroundColor = isSelected ? 'var(--app-accent-soft)' : 'transparent';
-      }}
-    >
-      <Checkbox
-        checked={isSelected}
-        style={{ marginRight: '12px', pointerEvents: 'none' }}
-      />
-      <Tooltip title={commit.hash}>
-        <code style={{
-          width: '100px',
-          marginRight: '12px',
-          fontFamily: 'Monaco, Consolas, monospace',
-          fontSize: '12px',
-          backgroundColor: 'var(--app-code-bg)',
-          padding: '2px 6px',
-          borderRadius: '4px'
-        }}>
-          {commit.hash?.substring(0, 8) || '-'}
-        </code>
-      </Tooltip>
-      <span style={{
-        width: '120px',
-        marginRight: '12px',
-        overflow: 'hidden',
-        textOverflow: 'ellipsis',
-        whiteSpace: 'nowrap'
-      }}>
-        {commit.author_name || '-'}
-      </span>
-      <span style={{
-        width: '120px',
-        marginRight: '12px',
-        color: 'var(--app-text-secondary)',
-        fontSize: '12px'
-      }}>
-        {formatCommitDate(commit.date)}
-      </span>
-      <span style={{
-        flex: 1,
-        overflow: 'hidden',
-        textOverflow: 'ellipsis',
-        whiteSpace: 'nowrap'
-      }}>
-        {commit.message || '-'}
-      </span>
-    </div>
-  );
-};

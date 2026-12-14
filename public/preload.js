@@ -37,24 +37,32 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getCommits: (branch, limit, skip) => ipcRenderer.invoke('git-get-commits', branch, limit, skip),
     getAllCommits: (branch) => ipcRenderer.invoke('git-get-all-commits', branch),
     getUserConfig: () => ipcRenderer.invoke('git-get-user-config'),
-    fetch: () => ipcRenderer.invoke('git-fetch'),
+    // remote 可选：刷新当前查看分支时传入该分支所属远程仓库；省略时按默认远程 fetch
+    // branch 可选：返回本次拉取给该分支带来的新增提交数与更新的远程引用数
+    fetch: (remote, branch) => ipcRenderer.invoke('git-fetch', remote, branch),
     pull: (branch) => ipcRenderer.invoke('git-pull', branch),
     // options 可选：{ remote, remoteBranch }，用户手动指定目标分支的推送目标
     forceSyncBranch: (branch, options) => ipcRenderer.invoke('git-force-sync-branch', branch, options),
-    // 解析指定分支的推送目标（custom 模式用）：优先 upstream，其次远程跟踪引用
-    resolvePushTarget: (branch) => ipcRenderer.invoke('git-resolve-push-target', branch),
+    // 当前项目的全部远程仓库（含 origin），供「指定分支合并」选择目标仓库
+    getRemotes: () => ipcRenderer.invoke('git-get-remotes'),
+    // 读取指定远程仓库的分支列表（实时查远程，失败回退本地远程跟踪引用）
+    getRemoteBranches: (remote) => ipcRenderer.invoke('git-get-remote-branches', remote),
     checkout: (branch) => ipcRenderer.invoke('git-checkout', branch),
     cherryPick: (commitShas) => ipcRenderer.invoke('git-cherry-pick', commitShas),
-    // remote/remoteBranch 省略时推送到 origin 的同名分支；遴选推送会传入解析出的推送目标
+    // remote/remoteBranch 省略时推送到 origin 的同名分支；
+    // 遴选推送会显式传入目标仓库（指定分支合并为界面选中的仓库）与远程分支名
     push: (branch, remote, remoteBranch) => ipcRenderer.invoke('git-push', branch, remote, remoteBranch),
     createBranch: (branchName, baseBranch) => ipcRenderer.invoke('git-create-branch', branchName, baseBranch),
     deleteLocalBranch: (branchName, force) => ipcRenderer.invoke('git-delete-local-branch', branchName, force),
     deleteRemoteBranch: (branchName, remote) => ipcRenderer.invoke('git-delete-remote-branch', branchName, remote),
     hasUncommittedChanges: () => ipcRenderer.invoke('git-has-uncommitted-changes'),
     getUnmergedFiles: (cwd) => ipcRenderer.invoke('git-get-unmerged-files', cwd),
-    checkHasNewCommits: (targetBranch, cwd) => ipcRenderer.invoke('git-check-has-new-commits', targetBranch, cwd),
+    // remote 可选：与指定远程仓库的 <remote>/<branch> 比较，省略时按 origin
+    checkHasNewCommits: (targetBranch, cwd, remote) => ipcRenderer.invoke('git-check-has-new-commits', targetBranch, cwd, remote),
     stashCreate: (message) => ipcRenderer.invoke('git-stash-create', message),
-    stashPop: () => ipcRenderer.invoke('git-stash-pop'),
+    // expectedRef：创建 stash 时记录的 ref，主进程会校验 pop 的是自己创建的那条，
+    // 避免并发场景下误 pop 掉别人的 stash；不传时由主进程按原行为处理
+    stashPop: (expectedRef) => ipcRenderer.invoke('git-stash-pop', expectedRef || null),
     getRemoteUrl: (remoteName) => ipcRenderer.invoke('git-get-remote-url', remoteName),
     commitExists: (branch, commitHash) => ipcRenderer.invoke('git-commit-exists', branch, commitHash),
     checkCommitsInBranch: (branch, commitSubjects, remote) => ipcRenderer.invoke('git-check-commits-in-branch', branch, commitSubjects, remote),
@@ -78,11 +86,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
     applyVersionReplacement: (params, cwd) => ipcRenderer.invoke('git-apply-version-replacement', params, cwd),
     squashIntoParent: (params, cwd) => ipcRenderer.invoke('git-squash-into-parent', params, cwd),
     checkBehind: (branch) => ipcRenderer.invoke('git-check-behind', branch),
-    // 合并提交：把选中的连续提交压缩成一条本地提交（仅当前分支末端，不自动推送）
+    // 合并提交：把选中的连续提交压缩成一条本地提交
+    // 目标分支不是当前分支时由主进程先切换、合并完成后自动切回原分支（需工作区干净）
     squashCommits: (params) => ipcRenderer.invoke('git-squash-commits', params),
-    // 合并提交前置检测：当前分支/选中提交是否已推送到远程
+    // 合并提交前置检测：指定分支（默认当前分支）/选中提交是否已推送到远程
     getBranchPushStatus: (params) => ipcRenderer.invoke('git-get-branch-push-status', params),
-    // 强制推送当前分支到远程（合并提交成功后由用户确认）
+    // 轻量探测远程分支是否有更新（ls-remote，不下载对象、不改引用；不执行 fetch）
+    checkRemoteUpdate: (params) => ipcRenderer.invoke('git-check-remote-update', params),
+    // 强制推送指定分支（默认当前分支）到远程（合并提交成功后由用户确认）
     forcePushBranch: (params) => ipcRenderer.invoke('git-force-push-branch', params),
     mergeContinue: () => ipcRenderer.invoke('git-merge-continue'),
     mergeAbort: () => ipcRenderer.invoke('git-merge-abort'),

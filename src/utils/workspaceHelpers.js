@@ -221,7 +221,19 @@ export const showAuthorEmailDialog = async (invalidCommits, defaultEmail = '') =
   return await new Promise((resolve) => {
     let inputValue = defaultEmail;
 
-    const { destroy } = modal.confirm({
+    // 统一收口：任何关闭路径（自定义 footer 按钮 / ESC / 关闭图标）都必须恰好 resolve 一次。
+    // antd 5.x 的 modal.confirm 在未传 onCancel 且未设 keyboard:false 时，ESC 会直接关闭弹窗
+    // 而不调用任何业务回调，导致外层 await 永久挂起、loading 永远为 true。
+    let settled = false;
+    let instance = null;
+    const settle = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+      instance?.destroy();
+    };
+
+    instance = modal.confirm({
       title: '检测到不合规的提交作者邮箱',
       width: 700,
       bodyStyle: { padding: '20px 24px' },
@@ -260,7 +272,7 @@ export const showAuthorEmailDialog = async (invalidCommits, defaultEmail = '') =
       ),
       footer: (
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
-          <Button onClick={() => { destroy(); resolve(null); }}>
+          <Button onClick={() => settle(null)}>
             取消操作
           </Button>
           <Button type="primary" onClick={() => {
@@ -269,15 +281,16 @@ export const showAuthorEmailDialog = async (invalidCommits, defaultEmail = '') =
               message.error(`请输入合法的 ${COMPLIANT_EMAIL_DOMAIN} 邮箱`);
               return;
             }
-            destroy();
-            resolve(email);
+            settle(email);
           }}>
             确认
           </Button>
         </div>
       ),
       closable: false,
-      maskClosable: false
+      maskClosable: false,
+      keyboard: false,
+      onCancel: () => settle(null)
     });
   });
 };
@@ -322,8 +335,8 @@ export const ensureAuthorEmailCompliance = async ({ commits, settings, setSettin
   return { proceed: true, invalidAuthorMap, replacementEmail };
 };
 
-// 根据合并类型获取目标分支列表
-export const getTargetBranches = (mergeType, settings, customBranchInputs) => {
+// 根据合并类型获取目标分支列表（指定分支合并在界面上直接多选，不走这里）
+export const getTargetBranches = (mergeType, settings) => {
   switch (mergeType) {
     case 'test':
       return settings.testBranches?.split('\n').filter(Boolean) || [];
@@ -331,12 +344,28 @@ export const getTargetBranches = (mergeType, settings, customBranchInputs) => {
       return settings.releaseBranches?.split('\n').filter(Boolean) || [];
     case 'bug':
       return settings.bugTestBranches?.split('\n').filter(Boolean) || [];
-    case 'custom':
-      return customBranchInputs.map(b => b.trim()).filter(Boolean);
     default:
       return [];
   }
 };
+
+/**
+ * 解析目标分支要操作/推送到的远程仓库与远程分支名。
+ *
+ * 「指定分支合并」的目标仓库由界面选择（targetRemote，默认 origin，其它远程仓库为候选项），
+ * 目标分支就是从该仓库读出来的分支，因此远程分支名与目标分支名一致；
+ * 其余合并类型（bugfix / 需求提测 / 入库）的目标分支固定在 origin。
+ *
+ * @param {Object} params
+ * @param {string} params.mergeType - 合并类型
+ * @param {string} [params.targetRemote] - 界面选中的目标仓库（仅 custom 模式有效）
+ * @param {string} params.targetBranch - 目标分支名
+ * @returns {{remote: string, remoteBranch: string}}
+ */
+export const resolveTargetForBranch = ({ mergeType, targetRemote, targetBranch }) => ({
+  remote: (mergeType === 'custom' && targetRemote) || 'origin',
+  remoteBranch: targetBranch,
+});
 
 /**
  * Modal.confirm 的 content 是静态 JSX：外层局部变量变化不会触发重新渲染。
@@ -374,7 +403,18 @@ export const promptConflictStrategy = ({ conflictBranches, cleanBranches, aiTool
     const hasTools = aiTools.length > 0;
     const selectedTool = () => aiTools.find((tool) => tool.id === selectedToolId) || null;
 
-    const { destroy } = modal.confirm({
+    // 统一收口：自定义 footer 按钮 / ESC / 关闭图标等任何关闭路径都恰好 resolve 一次，
+    // 否则外层 await 永久挂起（loading 不复位、stash 不恢复、目标分支流程卡死）。
+    let settled = false;
+    let instance = null;
+    const settle = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+      instance?.destroy();
+    };
+
+    instance = modal.confirm({
       title: '以下目标分支遴选时存在冲突',
       width: 600,
       styles: { body: { padding: '20px 24px' } },
@@ -434,23 +474,25 @@ export const promptConflictStrategy = ({ conflictBranches, cleanBranches, aiTool
       ),
       footer: (
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
-          <Button onClick={() => { destroy(); resolve(null); }}>
+          <Button onClick={() => settle(null)}>
             跳过冲突分支
           </Button>
-          <Button onClick={() => { destroy(); resolve({ strategy: 'manual', tool: null }); }}>
+          <Button onClick={() => settle({ strategy: 'manual', tool: null })}>
             手动处理
           </Button>
           <Button
             type="primary"
             disabled={!hasTools}
-            onClick={() => { destroy(); resolve({ strategy: 'agent', tool: selectedTool() }); }}
+            onClick={() => settle({ strategy: 'agent', tool: selectedTool() })}
           >
             AI 自动处理
           </Button>
         </div>
       ),
       closable: false,
-      maskClosable: false
+      maskClosable: false,
+      keyboard: false,
+      onCancel: () => settle(null)
     });
   });
 };
@@ -462,12 +504,13 @@ export const promptConflictStrategy = ({ conflictBranches, cleanBranches, aiTool
  * （会报 "needs merge" / "could not write index"），此时中止操作并给出明确提示，
  * 不再把晦涩的 git 原文抛给用户。
  * @param {string} stashMessage - stash 记录的信息
- * @returns {Promise<{ok: boolean, stashed: boolean}>} ok=false 表示应中止当前操作
+ * @returns {Promise<{ok: boolean, stashed: boolean, stashRef: string|null}>}
+ *          ok=false 表示应中止当前操作；stashed=true 时 stashRef 为本次创建的 stash 引用
  */
 export const stashUncommittedChangesIfNeeded = async (stashMessage) => {
   const hasUncommitted = await window.electronAPI.git.hasUncommittedChanges();
   if (!hasUncommitted) {
-    return { ok: true, stashed: false };
+    return { ok: true, stashed: false, stashRef: null };
   }
 
   const unmergedResult = await window.electronAPI.git.getUnmergedFiles();
@@ -508,121 +551,45 @@ export const stashUncommittedChangesIfNeeded = async (stashMessage) => {
         afterClose: () => resolve()
       });
     });
-    return { ok: false, stashed: false };
+    return { ok: false, stashed: false, stashRef: null };
   }
 
   console.log(`[stashUncommittedChangesIfNeeded] 检测到未提交的更改，自动 stash: ${stashMessage}`);
-  await window.electronAPI.git.stashCreate(stashMessage);
-  message.info('已自动暂存未提交的更改');
-  return { ok: true, stashed: true };
-};
-
-// 验证自定义分支是否存在，返回 { valid: string[], invalid: string[] }
-export const validateCustomBranches = async (branchNames) => {
-  await window.electronAPI.git.fetch();
-  const allBranches = await window.electronAPI.git.getBranches();
-
-  const valid = [];
-  const invalid = [];
-
-  for (const branch of branchNames) {
-    if (allBranches.includes(branch)) {
-      valid.push(branch);
-    } else {
-      try {
-        await window.electronAPI.git.fetchBranch(branch);
-        valid.push(branch);
-      } catch {
-        invalid.push(branch);
-      }
-    }
+  // 以主进程返回的 stashed 为准：工作区实际没有可暂存内容时不会真正创建 stash，
+  // 此时既不能提示"已自动暂存"，调用方也不能在 finally 里 pop（会误弹出用户已有的 stash）
+  const created = await window.electronAPI.git.stashCreate(stashMessage);
+  const stashed = Boolean(created?.stashed);
+  const stashRef = created?.stashRef || null;
+  if (stashed) {
+    message.info('已自动暂存未提交的更改');
+  } else {
+    console.log('[stashUncommittedChangesIfNeeded] 主进程未创建 stash，跳过恢复提示');
   }
-
-  return { valid, invalid };
+  return { ok: true, stashed, stashRef };
 };
 
 /**
- * custom 模式下同名分支存在于多个远程仓库时，让用户选择要推送到的远程仓库。
- * 此时分支名是确定的（与目标分支同名），只需要确认远程仓库。
- * @param {{branch: string, candidates: string[]}} params
- * @returns {Promise<string|null>} 返回远程仓库名；null 表示用户选择跳过该分支
+ * 恢复本次操作自动创建的 stash（操作结束/失败时调用，替代原来的无条件 git.stashPop）。
+ * 传入创建时拿到的 stashRef：主进程会校验当前 refs/stash 是否仍是该引用，
+ * 不一致时拒绝恢复，避免误 pop 用户在操作期间新建的 stash。
+ * @param {string|null} stashRef - stashUncommittedChangesIfNeeded 返回的 stashRef
+ * @returns {Promise<boolean>} true 表示无需恢复或恢复成功；false 表示恢复失败（已提示用户手动处理）
  */
-export const promptRemoteSelectForBranch = ({ branch, candidates }) => {
-  return new Promise((resolve) => {
-    const options = (candidates || []).map((name) => ({ label: name, value: name }));
-    let selectedRemote = options[0]?.value || '';
-
-    const { destroy } = modal.confirm({
-      title: '请选择目标分支所属的远程仓库',
-      width: 480,
-      styles: { body: { padding: '20px 24px' } },
-      content: (
-        <div>
-          <p>分支 {branch} 在以下远程仓库中都存在，请确认要推送到的远程仓库：</p>
-          <SelectWithState
-            value={selectedRemote}
-            placeholder="请选择远程仓库"
-            options={options}
-            onChange={(value) => { selectedRemote = value; }}
-          />
-        </div>
-      ),
-      footer: (
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
-          <Button onClick={() => { destroy(); resolve(null); }}>
-            跳过该分支
-          </Button>
-          <Button type="primary" onClick={() => {
-            if (!selectedRemote) {
-              message.error('请选择远程仓库');
-              return;
-            }
-            destroy();
-            resolve(selectedRemote);
-          }}>
-            确认
-          </Button>
-        </div>
-      ),
-      closable: false,
-      maskClosable: false
-    });
-  });
-};
-
-/**
- * 解析目标分支所属的远程仓库与远程分支名（custom 模式的所有操作共用）。
- * 识别顺序由主进程完成：upstream 配置 → 远程跟踪引用；多个远程仓库都有同名分支时
- * 弹窗让用户选一次；识别不到时回退 origin（提测/Bug提测/入库等固定 origin 的模式无需调用）。
- * @param {string} branch - 目标分支名
- * @param {string} [logPrefix] - 日志前缀，便于区分调用方
- * @returns {Promise<{remote: string, remoteBranch: string, source: string}|null>} null 表示用户取消（跳过该分支）
- */
-export const resolveBranchTargetForBranch = async (branch, logPrefix = 'resolveBranchTarget') => {
-  let resolved = null;
+export const restoreStashedChanges = async (stashRef) => {
+  if (!stashRef) return true;
   try {
-    resolved = await window.electronAPI.git.resolvePushTarget(branch);
-  } catch (e) {
-    console.warn(`[${logPrefix}] 解析 ${branch} 的远程仓库失败: ${e.message}，回退 origin`);
-    return { remote: 'origin', remoteBranch: branch, source: 'fallback' };
-  }
-
-  if (resolved?.ok) {
-    console.log(`[${logPrefix}] ${branch} 的远程仓库已识别(${resolved.source}): ${resolved.remote}/${resolved.remoteBranch}`);
-    return { remote: resolved.remote, remoteBranch: resolved.remoteBranch, source: resolved.source };
-  }
-
-  if (resolved?.source === 'ambiguous') {
-    const chosen = await promptRemoteSelectForBranch({ branch, candidates: resolved.candidates });
-    if (!chosen) {
-      return null;
+    const result = await window.electronAPI.git.stashPop(stashRef);
+    if (result && result.success === false) {
+      message.warning(result.error || '恢复暂存的更改失败，请手动处理');
+      return false;
     }
-    console.log(`[${logPrefix}] 用户选择 ${branch} 的远程仓库: ${chosen}`);
-    return { remote: chosen, remoteBranch: branch, source: 'manual' };
+    message.info('已恢复之前暂存的更改');
+    return true;
+  } catch (error) {
+    console.error('[restoreStashedChanges] 恢复 stash 失败:', error);
+    message.warning('恢复暂存的更改失败，请手动处理');
+    return false;
   }
-
-  console.warn(`[${logPrefix}] 无法识别 ${branch} 的远程仓库(${resolved?.source || 'unknown'})，回退 origin`);
-  return { remote: 'origin', remoteBranch: branch, source: 'fallback' };
 };
 
 // 从提交记录中提取问题单号

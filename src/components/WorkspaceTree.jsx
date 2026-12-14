@@ -13,6 +13,7 @@ import {
   InboxOutlined,
   MoreOutlined,
   PlusOutlined,
+  ProjectOutlined,
   SearchOutlined,
 } from '@ant-design/icons';
 import HighlightedText from './HighlightedText';
@@ -349,7 +350,7 @@ const WorkspaceTree = ({
         onClick={() => onSelectProject(project)}
       >
         <span className="row-icon">
-          <FolderOutlined />
+          <ProjectOutlined />
         </span>
         <span className="row-label">
           <HighlightedText text={project.name || project.path} ranges={nameRanges} />

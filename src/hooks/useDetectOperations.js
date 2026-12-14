@@ -1,13 +1,14 @@
 import { useCallback } from 'react';
 import { message } from '../utils/feedback';
 
-import { validateCustomBranches as validateCustomBranchesUtil, sortCommitsByListOrderDesc, resolveBranchTargetForBranch, stashUncommittedChangesIfNeeded } from '../utils/workspaceHelpers';
+import { sortCommitsByListOrderDesc, resolveTargetForBranch, stashUncommittedChangesIfNeeded, restoreStashedChanges } from '../utils/workspaceHelpers';
 import { detectBranchConflicts } from '../utils/conflictDetect';
 
 export function useDetectOperations({
   selectedCommits,
   selectedTargetBranches,
   mergeType,
+  targetRemote,
   currentBranch,
   currentUser,
   findCommitByHash,
@@ -22,17 +23,30 @@ export function useDetectOperations({
   setVersionDetecting,
   setVersionDetectProgress,
   setVersionDetectResultModal,
+  // 入口互斥：遴选推送 / 创建合并分支 / 其它检测执行中时为 true。
+  // 三个检测入口据此直接拒绝，避免并发 git 操作（checkout / fetch / forceSync）互相打断。
+  operationBusy = false,
   // 任务结束回调：把检测结果上报给左侧工作区状态灯
   onTaskResult,
 }) {
 
   const handleDetectConflicts = useCallback(async () => {
+    // 入口互斥：有其它任务在跑时直接拒绝（必须在 setConflictDetecting(true) 之前）
+    if (operationBusy) {
+      message.warning('当前有其他任务正在执行，请稍后再试');
+      return;
+    }
     if (selectedCommits.length === 0) {
       message.warning('请选择要检测的提交记录');
       return;
     }
     if (selectedTargetBranches.length === 0) {
-      message.warning(mergeType === 'custom' ? '请输入至少一个目标分支' : '请选择目标分支');
+      message.warning('请选择目标分支');
+      return;
+    }
+    // 指定分支合并：目标仓库由界面选择，检测必须针对该仓库的分支
+    if (mergeType === 'custom' && !targetRemote) {
+      message.warning('请先选择目标仓库');
       return;
     }
 
@@ -41,56 +55,48 @@ export function useDetectOperations({
       visible: true,
       current: 0,
       total: selectedTargetBranches.length,
-      status: mergeType === 'custom' ? '正在验证分支...' : '正在准备检测冲突...'
-    });
-
-    // custom 模式：验证分支是否存在
-    let effectiveBranches = selectedTargetBranches;
-    if (mergeType === 'custom') {
-      const { valid, invalid } = await validateCustomBranchesUtil(selectedTargetBranches);
-      invalid.forEach(b => message.warning(`分支 "${b}" 不存在，已跳过`));
-      if (valid.length === 0) {
-        message.error('没有有效的目标分支，操作终止');
-        setConflictDetecting(false);
-        setConflictProgress(prev => ({ ...prev, visible: false }));
-        return;
-      }
-      effectiveBranches = valid;
-    }
-
-    const timestamp = new Date().toISOString();
-    console.log(`[${timestamp}] [handleDetectConflicts] 开始检测冲突`);
-    console.log(`[${timestamp}] [handleDetectConflicts] 选中的提交: ${selectedCommits.length}个`);
-    console.log(`[${timestamp}] [handleDetectConflicts] 目标分支: ${effectiveBranches.join(', ')}`);
-
-    setConflictProgress({
-      visible: true,
-      current: 0,
-      total: effectiveBranches.length,
       status: '正在准备检测冲突...'
     });
 
-    // 按「界面列表中的位置」逆序排列，保证从最早的提交开始遴选（界面列表是最新在前）
-    const commitsToCherryPick = sortCommitsByListOrderDesc([...selectedCommits], commitList);
+    // 是否成功自动 stash，用于结束时精确恢复（stash 失败时不会误 pop）。
+    // 重要：所有前置 await（分支校验 / stash / 检测）都必须放在 try 内，
+    // 否则任一 reject 都会跳过 finally，导致 closable:false 的进度遮罩永久锁死。
+    let stashRef = null;
     const originalBranch = currentBranch;
 
-    // 是否成功自动 stash，用于结束时精确恢复（stash 失败时不会误 pop）
-    let stashed = false;
-
     try {
+      // 目标分支都来自目标仓库的分支列表，无需再逐个校验
+      const effectiveBranches = selectedTargetBranches;
+
+      const timestamp = new Date().toISOString();
+      console.log(`[${timestamp}] [handleDetectConflicts] 开始检测冲突`);
+      console.log(`[${timestamp}] [handleDetectConflicts] 选中的提交: ${selectedCommits.length}个`);
+      console.log(`[${timestamp}] [handleDetectConflicts] 目标分支: ${effectiveBranches.join(', ')}`);
+
+      setConflictProgress({
+        visible: true,
+        current: 0,
+        total: effectiveBranches.length,
+        status: '正在准备检测冲突...'
+      });
+
+      // 按「界面列表中的位置」逆序排列，保证从最早的提交开始遴选（界面列表是最新在前）
+      const commitsToCherryPick = sortCommitsByListOrderDesc([...selectedCommits], commitList);
+
       // 有未提交改动时自动暂存；若仓库处于未解决的合并冲突则中止并给出明确提示
       // （git 不允许在冲突状态下 stash）
       const stashResult = await stashUncommittedChangesIfNeeded('Git合并辅助冲突检测stash');
       if (!stashResult.ok) {
         return;
       }
-      stashed = stashResult.stashed;
+      stashRef = stashResult.stashRef || null;
 
       // 「检测冲突」按钮的探测实现（遴选流程直接遴选，不再预检）
       const results = await detectBranchConflicts({
         branches: effectiveBranches,
         commitsToCherryPick,
         mergeType,
+        targetRemote,
         currentUser,
         originBranch: originalBranch,
         logPrefix: 'handleDetectConflicts',
@@ -103,11 +109,6 @@ export function useDetectOperations({
           }));
         },
       });
-
-      if (stashed) {
-        await window.electronAPI.git.stashPop();
-        stashed = false;
-      }
 
       console.log(`[${new Date().toISOString()}] [handleDetectConflicts] 检测完成，结果:`, results);
 
@@ -135,29 +136,34 @@ export function useDetectOperations({
       } catch (e) {
         // ignore
       }
-
-      if (stashed) {
-        try {
-          await window.electronAPI.git.stashPop();
-          stashed = false;
-        } catch (e) {
-          // ignore
-        }
-      }
     } finally {
       setConflictDetecting(false);
       setConflictProgress(prev => ({ ...prev, visible: false }));
+      // 精确恢复本次自动创建的 stash（stashRef 为空表示无需恢复，避免误弹用户自己的 stash）
+      if (stashRef) {
+        await restoreStashedChanges(stashRef);
+        stashRef = null;
+      }
       await loadCurrentBranch();
     }
-  }, [selectedCommits, selectedTargetBranches, mergeType, currentBranch, currentUser, commitList, loadCurrentBranch, setConflictDetecting, setConflictProgress, setConflictResultModal, onTaskResult]);
+  }, [selectedCommits, selectedTargetBranches, mergeType, targetRemote, currentBranch, currentUser, commitList, loadCurrentBranch, setConflictDetecting, setConflictProgress, setConflictResultModal, onTaskResult, operationBusy]);
 
   const handleDetectChanges = useCallback(async () => {
+    // 入口互斥：有其它任务在跑时直接拒绝（必须在 setChangeDetecting(true) 之前）
+    if (operationBusy) {
+      message.warning('当前有其他任务正在执行，请稍后再试');
+      return;
+    }
     if (selectedCommits.length === 0) {
       message.warning('请选择要检测的提交记录');
       return;
     }
     if (selectedTargetBranches.length === 0) {
-      message.warning(mergeType === 'custom' ? '请输入至少一个目标分支' : '请选择目标分支');
+      message.warning('请选择目标分支');
+      return;
+    }
+    if (mergeType === 'custom' && !targetRemote) {
+      message.warning('请先选择目标仓库');
       return;
     }
 
@@ -166,57 +172,46 @@ export function useDetectOperations({
       visible: true,
       current: 0,
       total: selectedTargetBranches.length,
-      status: mergeType === 'custom' ? '正在验证分支...' : '正在准备检测变更...'
-    });
-
-    // custom 模式：验证分支是否存在（内部已执行 git fetch）
-    let effectiveBranches = selectedTargetBranches;
-    if (mergeType === 'custom') {
-      const { valid, invalid } = await validateCustomBranchesUtil(selectedTargetBranches);
-      invalid.forEach(b => message.warning(`分支 "${b}" 不存在，已跳过`));
-      if (valid.length === 0) {
-        message.error('没有有效的目标分支，操作终止');
-        setChangeDetecting(false);
-        setChangeDetectProgress(prev => ({ ...prev, visible: false }));
-        return;
-      }
-      effectiveBranches = valid;
-    }
-
-    const isSingleCommit = selectedCommits.length === 1;
-    const timestamp = new Date().toISOString();
-    console.log(`[${timestamp}] [handleDetectChanges] 开始检测变更`);
-    console.log(`[${timestamp}] [handleDetectChanges] 选中的提交: ${selectedCommits.length}个`);
-    console.log(`[${timestamp}] [handleDetectChanges] 目标分支: ${effectiveBranches.join(', ')}`);
-
-    // 获取选中提交的 commit message (subject line) 用于精确比对
-    const selectedCommitsData = selectedCommits.map(hash => findCommitByHash(hash)).filter(Boolean);
-    const commitSubjects = selectedCommitsData.map(c => c.message || '').filter(Boolean);
-
-    if (commitSubjects.length === 0) {
-      message.error('无法获取选中提交的commit信息');
-      setChangeDetecting(false);
-      setChangeDetectProgress(prev => ({ ...prev, visible: false }));
-      return;
-    }
-
-    setChangeDetectProgress({
-      visible: true,
-      current: 0,
-      total: effectiveBranches.length,
       status: '正在准备检测变更...'
     });
 
-    // 先获取远程最新分支信息（custom 模式已在 validateCustomBranches 中 fetch，非 custom 模式需单独 fetch）
-    if (mergeType !== 'custom') {
-      setChangeDetectProgress(prev => ({ ...prev, status: '正在获取远程分支最新信息...' }));
-      await window.electronAPI.git.fetch();
-    }
-
-    // 无需 stash/checkout —— 只读操作，直接比较 commit message
-    const results = [];
-
+    // 重要：custom 分支校验、commit 信息读取、git.fetch 等前置 await 都必须放在 try 内，
+    // 否则任一 reject 都会跳过 finally，closable:false 的进度遮罩会永久锁死。
     try {
+      // 目标分支都来自目标仓库的分支列表，无需再逐个校验
+      const effectiveBranches = selectedTargetBranches;
+
+      const isSingleCommit = selectedCommits.length === 1;
+      const timestamp = new Date().toISOString();
+      console.log(`[${timestamp}] [handleDetectChanges] 开始检测变更`);
+      console.log(`[${timestamp}] [handleDetectChanges] 选中的提交: ${selectedCommits.length}个`);
+      console.log(`[${timestamp}] [handleDetectChanges] 目标分支: ${effectiveBranches.join(', ')}`);
+
+      // 获取选中提交的 commit message (subject line) 用于精确比对
+      const selectedCommitsData = selectedCommits.map(hash => findCommitByHash(hash)).filter(Boolean);
+      const commitSubjects = selectedCommitsData.map(c => c.message || '').filter(Boolean);
+
+      if (commitSubjects.length === 0) {
+        message.error('无法获取选中提交的commit信息');
+        return; // 复位统一交给 finally
+      }
+
+      setChangeDetectProgress({
+        visible: true,
+        current: 0,
+        total: effectiveBranches.length,
+        status: '正在准备检测变更...'
+      });
+
+      // 先获取远程最新分支信息（custom 模式在下面的分支循环里逐个 fetchBranch，非 custom 模式统一 fetch）
+      if (mergeType !== 'custom') {
+        setChangeDetectProgress(prev => ({ ...prev, status: '正在获取远程分支最新信息...' }));
+        await window.electronAPI.git.fetch();
+      }
+
+      // 无需 stash/checkout —— 只读操作，直接比较 commit message
+      const results = [];
+
       for (let i = 0; i < effectiveBranches.length; i++) {
         const targetBranch = effectiveBranches[i];
 
@@ -226,23 +221,10 @@ export function useDetectOperations({
         }));
 
         try {
-          // custom 模式：先解析该分支所属远程仓库，再读取该远程分支上的提交记录
-          let target = { remote: 'origin', remoteBranch: targetBranch };
-          if (mergeType === 'custom') {
-            const resolvedTarget = await resolveBranchTargetForBranch(targetBranch, 'handleDetectChanges');
-            if (!resolvedTarget) {
-              results.push({
-                targetBranch,
-                commits: Object.fromEntries(commitSubjects.map(s => [s, false])),
-                error: '已跳过：未选择远程仓库'
-              });
-              setChangeDetectProgress(prev => ({ ...prev, current: i + 1 }));
-              continue;
-            }
-            target = resolvedTarget;
-          }
+          // 目标仓库由界面选择（custom），其它合并类型固定 origin
+          const target = resolveTargetForBranch({ mergeType, targetRemote, targetBranch });
 
-          // 自定义分支可能属于非 origin 的远程仓库，先更新该远程分支引用，避免读到过期提交
+          // custom 的目标仓库可能不是 origin，先更新该远程分支引用，避免读到过期提交
           if (mergeType === 'custom') {
             try {
               await window.electronAPI.git.fetchBranch(target.remoteBranch, target.remote);
@@ -313,9 +295,14 @@ export function useDetectOperations({
       setChangeDetecting(false);
       setChangeDetectProgress(prev => ({ ...prev, visible: false }));
     }
-  }, [selectedCommits, selectedTargetBranches, mergeType, findCommitByHash, setChangeDetecting, setChangeDetectProgress, setChangeDetectResultModal, onTaskResult]);
+  }, [selectedCommits, selectedTargetBranches, mergeType, targetRemote, findCommitByHash, setChangeDetecting, setChangeDetectProgress, setChangeDetectResultModal, onTaskResult, operationBusy]);
 
   const handleDetectVersion = useCallback(async () => {
+    // 入口互斥：有其它任务在跑时直接拒绝（必须在 setVersionDetecting(true) 之前）
+    if (operationBusy) {
+      message.warning('当前有其他任务正在执行，请稍后再试');
+      return;
+    }
     if (selectedCommits.length === 0) {
       message.warning('请选择要检测的提交记录');
       return;
@@ -326,6 +313,10 @@ export function useDetectOperations({
     }
     if (selectedTargetBranches.length === 0) {
       message.warning('请选择目标分支');
+      return;
+    }
+    if (mergeType === 'custom' && !targetRemote) {
+      message.warning('请先选择目标仓库');
       return;
     }
 
@@ -367,7 +358,21 @@ export function useDetectOperations({
         }));
 
         try {
-          const branchResults = await window.electronAPI.git.detectVersion(targetBranch, commitMessage);
+          // custom 模式读取所选目标仓库上的版本 tag，其它类型固定 origin
+          const target = resolveTargetForBranch({ mergeType, targetRemote, targetBranch });
+          if (mergeType === 'custom') {
+            // 目标仓库可能不是 origin：先更新远程引用，避免 <remote>/<branch> 不存在或过期
+            try {
+              await window.electronAPI.git.fetchBranch(target.remoteBranch, target.remote);
+            } catch (e) {
+              console.warn(`[handleDetectVersion] 拉取 ${target.remote}/${target.remoteBranch} 失败: ${e.message}`);
+            }
+          }
+          const branchResults = await window.electronAPI.git.detectVersion(
+            targetBranch,
+            commitMessage,
+            target.remote
+          );
           allResults.push({
             targetBranch,
             tags: branchResults
@@ -411,7 +416,7 @@ export function useDetectOperations({
     } finally {
       setVersionDetecting(false);
     }
-  }, [selectedCommits, selectedTargetBranches, findCommitByHash, setVersionDetecting, setVersionDetectProgress, setVersionDetectResultModal, onTaskResult]);
+  }, [selectedCommits, selectedTargetBranches, mergeType, targetRemote, findCommitByHash, setVersionDetecting, setVersionDetectProgress, setVersionDetectResultModal, onTaskResult, operationBusy]);
 
   const handleOpenInBrowser = useCallback(async () => {
     try {

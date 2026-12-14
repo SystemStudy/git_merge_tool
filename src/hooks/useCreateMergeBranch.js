@@ -17,12 +17,12 @@ import {
   generateRandomBranchSuffix,
   showMergeBranchConflictDialog,
   MERGE_BRANCH_CONFLICT_STRATEGY_LABELS,
-  validateCustomBranches,
-  resolveBranchTargetForBranch,
+  resolveTargetForBranch,
   extractIssueNumber,
   generateBranchName,
   ensureAuthorEmailCompliance,
   stashUncommittedChangesIfNeeded,
+  restoreStashedChanges,
   promptConflictStrategy,
 } from '../utils/workspaceHelpers';
 import { showVersionJsonDialog } from '../components/VersionJsonModal';
@@ -37,6 +37,7 @@ export const useCreateMergeBranch = ({
   selectedCommits,
   selectedTargetBranches,
   mergeType,
+  targetRemote,
   currentBranch,
   currentUser,
   settings,
@@ -79,19 +80,19 @@ export const useCreateMergeBranch = ({
     }
 
     if (selectedTargetBranches.length === 0) {
-      message.warning(mergeType === 'custom' ? '请输入至少一个目标分支' : '请选择目标分支');
+      message.warning('请选择目标分支');
+      return;
+    }
+    // 指定分支合并：目标仓库与目标分支都来自界面选择，推送与合并请求都必须落在它们上面
+    if (mergeType === 'custom' && !targetRemote) {
+      message.warning('请先选择目标仓库');
       return;
     }
 
     setLoading(true);
 
-    // custom 模式：验证分支是否存在（仅在有目标分支时验证）
-    let effectiveBranches = selectedTargetBranches;
-    if (mergeType === 'custom' && selectedTargetBranches.length > 0) {
-      const { valid, invalid } = await validateCustomBranches(selectedTargetBranches);
-      invalid.forEach(b => message.warning(`分支 "${b}" 不存在，已跳过`));
-      effectiveBranches = valid;
-    }
+    // 目标分支都来自目标仓库的分支列表，无需再逐个校验
+    const effectiveBranches = selectedTargetBranches;
 
     if (!settings.gitlabServerUrl || !settings.gitlabAccessToken) {
       console.warn(`[${timestamp}] [handleCreateMergeBranch] GitLab配置缺失`);
@@ -156,8 +157,9 @@ export const useCreateMergeBranch = ({
     // 多分支时遴选冲突、先跳过、待统一处理的冲突分支
     // { targetBranch, mergeBranchName, intendedBranchName, target, beforePickSha, targetVersion, conflict }
     const deferredBranchInfos = [];
-    // 是否成功自动 stash，用于结束时精确恢复（stash 失败时不会误 pop）
-    let stashed = false;
+    // 本次自动创建的 stash 引用（stashUncommittedChangesIfNeeded 的返回值），
+    // 用于结束时精确恢复；未真正创建 stash 时为 null（不会误 pop 用户已有的 stash）
+    let stashRef = null;
 
     // 多分支遴选时冲突分支先收集、留到所有分支跑完后再统一处理；
     // 单分支没有"跳过再回来"的余地，保持原有行为（冲突时立即弹出冲突窗口，窗口内自带 AI 智能解决按钮）
@@ -170,7 +172,7 @@ export const useCreateMergeBranch = ({
       if (!stashResult.ok) {
         return;
       }
-      stashed = stashResult.stashed;
+      stashRef = stashResult.stashRef || null;
 
       setMergeProgress({
         visible: true,
@@ -222,23 +224,11 @@ export const useCreateMergeBranch = ({
           status: `Cherry-pick ${currentOp}/${totalOperations}: ${targetBranch}`
         }));
 
-        // custom（指定分支）模式：解析该分支所属远程仓库（upstream → 远程跟踪引用）；
-        // 其他模式（提测/Bug提测/入库）的目标分支必定在 origin，无需解析。
-        let target = { remote: 'origin', remoteBranch: targetBranch };
+        // custom（指定分支合并）模式：使用界面选中的目标仓库；
+        // 其他模式（提测/Bug提测/入库）的目标分支必定在 origin。
+        const target = resolveTargetForBranch({ mergeType, targetRemote, targetBranch });
         if (mergeType === 'custom') {
-          const resolvedTarget = await resolveBranchTargetForBranch(targetBranch, 'handleCreateMergeBranch');
-          if (!resolvedTarget) {
-            console.log(`[${opTimestamp}] [handleCreateMergeBranch] 用户跳过目标分支 ${targetBranch}: 未选择远程仓库`);
-            results.push({
-              success: false,
-              targetBranch,
-              mergeBranch: null,
-              error: '已跳过：未选择远程仓库'
-            });
-            continue;
-          }
-          target = resolvedTarget;
-          // 自定义分支可能属于非 origin 的远程仓库，先更新该远程分支引用，
+          // 目标仓库可能不是 origin，先更新该远程分支引用，
           // 保证后续基于最新的远程分支创建合并分支
           try {
             await window.electronAPI.git.fetchBranch(target.remoteBranch, target.remote);
@@ -408,6 +398,7 @@ export const useCreateMergeBranch = ({
           sourceVersion,
           targetVersion,
           beforePickSha,
+          remote: target.remote,
           onBranchSuccess: async () => {
             // 写入 version.json（仅非 develop 分支，且用户已填写内容），并合并进最后一个遴选提交
             // 此时仍处于合并分支上、尚未 push，失败不阻断主流程
@@ -436,6 +427,9 @@ export const useCreateMergeBranch = ({
             try {
               await window.electronAPI.git.checkout(originalBranch);
               await window.electronAPI.git.deleteLocalBranch(actualBranchName, true);
+              // 本地分支已清理，移出清理清单：结束时不会再对它做「保留/删除」判断
+              const cleanedIndex = createdBranches.indexOf(actualBranchName);
+              if (cleanedIndex >= 0) createdBranches.splice(cleanedIndex, 1);
             } catch (e) {
               console.log(`[${opTimestamp}] [handleCreateMergeBranch] 清理合并分支 ${actualBranchName} 失败:`, e.message);
             }
@@ -492,17 +486,18 @@ export const useCreateMergeBranch = ({
       if (hasLocalWork) {
         console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] ========== 第二阶段：推送和创建合并请求 ==========`);
 
-        // 按远程仓库缓存项目路径与 GitLab 项目 ID。
-        // custom（指定分支）模式下不同目标分支可能属于不同远程仓库，MR 必须创建在目标分支所在的仓库上。
+        // 按远程仓库缓存项目路径与 GitLab 项目 ID：
+        // 合并请求必须创建在目标分支所在的仓库上（指定分支合并 = 界面选中的目标仓库）。
+        // 缓存键仍按仓库名区分，避免与其它合并类型的 origin 结果混用。
         const projectInfoCache = new Map();
         const resolveProjectInfo = async (remoteName) => {
-          const targetRemote = remoteName || 'origin';
-          if (projectInfoCache.has(targetRemote)) {
-            return projectInfoCache.get(targetRemote);
+          const remoteToUse = remoteName || 'origin';
+          if (projectInfoCache.has(remoteToUse)) {
+            return projectInfoCache.get(remoteToUse);
           }
 
-          const remoteUrl = await window.electronAPI.git.getRemoteUrl(targetRemote);
-          console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 远程仓库 ${targetRemote} 的URL: ${remoteUrl}`);
+          const remoteUrl = await window.electronAPI.git.getRemoteUrl(remoteToUse);
+          console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 远程仓库 ${remoteToUse} 的URL: ${remoteUrl}`);
 
           let projectPath = '';
           if (remoteUrl) {
@@ -513,8 +508,8 @@ export const useCreateMergeBranch = ({
           }
 
           if (!projectPath) {
-            console.error(`[${new Date().toISOString()}] [handleCreateMergeBranch] 无法从远程仓库 ${targetRemote} 的URL提取项目路径`);
-            throw new Error(`无法从远程仓库 ${targetRemote} 获取项目路径，请检查远程仓库配置`);
+            console.error(`[${new Date().toISOString()}] [handleCreateMergeBranch] 无法从远程仓库 ${remoteToUse} 的URL提取项目路径`);
+            throw new Error(`无法从远程仓库 ${remoteToUse} 获取项目路径，请检查远程仓库配置`);
           }
 
           const projectIdResult = await window.electronAPI.gitlab.getProjectId(
@@ -524,13 +519,13 @@ export const useCreateMergeBranch = ({
           );
 
           if (!projectIdResult.success) {
-            console.error(`[${new Date().toISOString()}] [handleCreateMergeBranch] 获取项目ID失败(${targetRemote}):`, projectIdResult.error);
-            throw new Error(`获取项目ID失败(${targetRemote}): ${projectIdResult.error}`);
+            console.error(`[${new Date().toISOString()}] [handleCreateMergeBranch] 获取项目ID失败(${remoteToUse}):`, projectIdResult.error);
+            throw new Error(`获取项目ID失败(${remoteToUse}): ${projectIdResult.error}`);
           }
 
           const info = { projectPath, projectId: projectIdResult.projectId };
-          console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 远程仓库 ${targetRemote} → 项目路径 ${projectPath}，项目ID ${info.projectId}`);
-          projectInfoCache.set(targetRemote, info);
+          console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 远程仓库 ${remoteToUse} → 项目路径 ${projectPath}，项目ID ${info.projectId}`);
+          projectInfoCache.set(remoteToUse, info);
           return info;
         };
 
@@ -617,28 +612,65 @@ export const useCreateMergeBranch = ({
           return { mrUrl, existingMr, mrError };
         };
 
-        // 推送合并分支并创建合并请求（主仓库串行路径，第二/第三阶段共用）
+        // 推送合并分支并创建合并请求（主仓库串行路径，第二/第三阶段共用）。
+        // [P0-4] 单个分支失败（推送被拒、GitLab 不可用、项目解析失败等）只记录到 results 并返回
+        // { success: false }，绝不向外抛出：一处失败不能中断整批，否则后续分支不再处理、
+        // 已完成的成果也会被 finally 一起清理掉。
         const pushAndCreateMr = async ({ targetBranch, mergeBranchName, target }) => {
           const remoteTarget = target || { remote: 'origin', remoteBranch: targetBranch };
-          setMergeProgress(prev => ({
-            ...prev,
-            status: `推送 ${mergeBranchName}`
-          }));
-          await window.electronAPI.git.push(mergeBranchName, remoteTarget.remote, mergeBranchName);
-          return createMrForBranch({ targetBranch, mergeBranchName, target: remoteTarget });
+          // 记录推送是否已经成功：推送成功后仅在「创建合并请求」环节失败时，
+          // 结果里要明确提示"分支已推送，仅合并请求失败"，避免用户误以为需要重复推送
+          let pushed = false;
+          try {
+            setMergeProgress(prev => ({
+              ...prev,
+              status: `推送 ${mergeBranchName}`
+            }));
+            await window.electronAPI.git.push(mergeBranchName, remoteTarget.remote, mergeBranchName);
+            pushed = true;
+            return await createMrForBranch({ targetBranch, mergeBranchName, target: remoteTarget });
+          } catch (error) {
+            const errorMessage = error?.message || String(error) || '推送或创建合并请求失败';
+            const errorDetail = pushed
+              ? `${errorMessage}（分支已推送成功，仅合并请求创建失败）`
+              : errorMessage;
+            console.error(`[${new Date().toISOString()}] [handleCreateMergeBranch] ${targetBranch} 推送或创建合并请求失败:`, error);
+            // 失败明细写入 results：字段与成功记录保持一致，结果弹窗 / onTaskResult 直接消费
+            results.push({
+              success: false,
+              sourceBranch: currentBranch,
+              targetBranch,
+              mergeBranch: mergeBranchName,
+              mrUrl: '',
+              existingMr: false,
+              error: errorDetail
+            });
+            setMergeProgress(prev => ({
+              ...prev,
+              results: [...results]
+            }));
+            message.warning(`分支 ${targetBranch} 推送或创建合并请求失败：${errorDetail}`);
+            return { success: false, targetBranch, mergeBranch: mergeBranchName, error: errorDetail };
+          }
         };
 
-        // 先解析第一个目标分支所在仓库的项目信息，尽早暴露 GitLab 配置问题
+        // [P1-8] 预解析仅用于尽早暴露 GitLab 配置问题，失败只告警、绝不阻断：
+        // GitLab 不可用必须不影响本地推送；合并请求阶段由 createMrForBranch 逐分支解析，
+        // 失败会作为该分支的失败记录进入 results，其余分支照常完成。
         // （所有分支都冲突时 branchInfos 为空，用冲突分支兜底，避免漏掉配置问题）
         setMergeProgress(prev => ({
           ...prev,
           status: '正在获取项目信息...'
         }));
-        await resolveProjectInfo(
-          branchInfos[0]?.target?.remote
-          || deferredBranchInfos[0]?.target?.remote
-          || 'origin'
-        );
+        try {
+          await resolveProjectInfo(
+            branchInfos[0]?.target?.remote
+            || deferredBranchInfos[0]?.target?.remote
+            || 'origin'
+          );
+        } catch (error) {
+          console.warn(`[${new Date().toISOString()}] [handleCreateMergeBranch] 预解析 GitLab 项目信息失败（不影响本地推送，合并请求阶段将逐分支记录失败）: ${error?.message || error}`);
+        }
 
         setMergeProgress(prev => ({
           ...prev,
@@ -661,7 +693,28 @@ export const useCreateMergeBranch = ({
             current: totalOperations + currentOp * 2 - 1
           }));
 
-          await pushAndCreateMr(item);
+          // pushAndCreateMr 内部已兜底；这里再兜一层，确保任何意外异常都不会中断整批推送
+          try {
+            await pushAndCreateMr(item);
+          } catch (error) {
+            const errorMessage = error?.message || String(error) || '推送或创建合并请求失败';
+            console.error(`[${opTimestamp}] [handleCreateMergeBranch] ${item.targetBranch} 推送流程异常:`, error);
+            const alreadyRecorded = results.some(
+              r => r.targetBranch === item.targetBranch && r.mergeBranch === item.mergeBranchName
+            );
+            if (!alreadyRecorded) {
+              results.push({
+                success: false,
+                sourceBranch: currentBranch,
+                targetBranch: item.targetBranch,
+                mergeBranch: item.mergeBranchName,
+                mrUrl: '',
+                existingMr: false,
+                error: errorMessage
+              });
+            }
+            message.warning(`分支 ${item.targetBranch} 推送或创建合并请求失败：${errorMessage}`);
+          }
 
           setMergeProgress(prev => ({
             ...prev,
@@ -771,6 +824,7 @@ export const useCreateMergeBranch = ({
               targetVersion: item.targetVersion,
               // 沿用第一阶段遴选前的 HEAD，保证 squash 覆盖两轮的全部提交
               beforePickSha: item.beforePickSha,
+              remote: item.target?.remote || 'origin',
               // 跳过第一阶段已处理的提交：重复 cherry-pick 已应用的旧提交时，
               // 补丁上下文可能已被后续提交改变，会误报冲突而不是被识别为 empty
               skipHashes: item.conflict.processedHashes,
@@ -946,6 +1000,7 @@ export const useCreateMergeBranch = ({
                   targetVersion: item.targetVersion,
                   // 沿用第一阶段遴选前的 HEAD，保证 squash 覆盖两轮的全部提交
                   beforePickSha: item.beforePickSha,
+                  remote: item.target?.remote || 'origin',
                   // 跳过第一阶段已处理的提交，避免重复应用导致误报冲突
                   skipHashes: item.conflict.processedHashes,
                   onBranchSuccess: async () => {
@@ -1137,7 +1192,45 @@ export const useCreateMergeBranch = ({
               }
             }
 
-            if (aiRecords.filter(Boolean).length > 0) {
+            // [P1-17] 用户点了「取消全部」后，禁止继续复核/重试/推送：取消只在此刻（AI 并行结束、
+            // 进入复核与第二轮重试之前）生效判定，一旦取消就整段跳过，绝不再 checkout + resetHard
+            // 重跑任何分支，也不推送、不创建合并请求。
+            const cancelledByUser = Boolean(aiCancelRef?.current);
+            if (cancelledByUser) {
+              // 关闭 AI 并行进度弹窗（用户取消时已关过一次，这里幂等兜底）
+              setAiResolve(prev => ({ ...prev, visible: false }));
+              // 清理并行处理残留的临时工作区：提交从未推送，工作区只是中间产物
+              for (const record of aiRecords.filter(Boolean)) {
+                if (!record?.worktreePath) continue;
+                const removed = await window.electronAPI.git.removeWorktree({ path: record.worktreePath });
+                if (!removed?.success) {
+                  console.warn(`[handleCreateMergeBranch] 取消后清理临时工作区失败: ${record.worktreePath} ${removed?.error || ''}`);
+                } else {
+                  console.log(`[handleCreateMergeBranch] 取消后已清理临时工作区: ${record.worktreePath}`);
+                }
+              }
+              // 冲突分支如实记录为「已取消」，让结果弹窗能展示全部明细（本地合并分支由 finally 保留）
+              for (const item of deferredBranchInfos) {
+                results.push({
+                  success: false,
+                  sourceBranch: currentBranch,
+                  targetBranch: item.targetBranch,
+                  mergeBranch: item.mergeBranchName,
+                  mrUrl: '',
+                  existingMr: false,
+                  error: '已取消（未推送该分支）',
+                  skipped: true,
+                });
+              }
+              console.log(`[handleCreateMergeBranch] 用户已取消 AI 批量处理：跳过复核、推送与合并请求创建，${deferredBranchInfos.length} 个冲突分支保留在本地待手工处理`);
+              message.info('已取消 AI 处理：冲突分支未推送、未创建合并请求，本地合并分支已保留');
+              setMergeProgress(prev => ({
+                ...prev,
+                current: prev.total,
+                results: [...results],
+                status: '已取消 AI 处理（未推送、未创建合并请求）'
+              }));
+            } else if (aiRecords.filter(Boolean).length > 0) {
               // 整批 AI 处理结束：关闭全程复用的那个进度弹窗，改为展示分组处理结果
               setAiResolve(prev => ({ ...prev, visible: false }));
 
@@ -1191,11 +1284,17 @@ export const useCreateMergeBranch = ({
                     ...prev,
                     status: `推送合并分支 ${item?.mergeBranchName || record.branch}`
                   }));
-                  const pushRes = await window.electronAPI.git.pushRef({
-                    sha: record.headSha,
-                    remote: remoteTarget.remote,
-                    remoteBranch: item.mergeBranchName,
-                  });
+                  // [P0-4] pushRef 异常(reject)也转成该分支的失败记录，避免中断后续分支的推送
+                  let pushRes;
+                  try {
+                    pushRes = await window.electronAPI.git.pushRef({
+                      sha: record.headSha,
+                      remote: remoteTarget.remote,
+                      remoteBranch: item.mergeBranchName,
+                    });
+                  } catch (error) {
+                    pushRes = { success: false, error: error?.message || '推送失败' };
+                  }
                   if (pushRes?.success) {
                     try {
                       await createMrForBranch({
@@ -1204,15 +1303,17 @@ export const useCreateMergeBranch = ({
                         target: remoteTarget,
                       });
                     } catch (error) {
-                      // 单个分支创建 MR 失败不阻断其它冲突分支（与遴选推送的推送阶段一致）
+                      // 单个分支创建 MR 失败不阻断其它冲突分支（与遴选推送的推送阶段一致）；
+                      // 此时分支已推送成功，提示中转达，避免用户误以为需要重新推送
+                      const errorDetail = `${error?.message || '创建合并请求失败'}（分支已推送成功，仅合并请求创建失败）`;
                       console.error(`[handleCreateMergeBranch] ${record.branch} 创建合并请求失败:`, error);
                       results.push({
                         success: false,
                         targetBranch: record.branch,
                         mergeBranch: item?.mergeBranchName,
-                        error: error.message
+                        error: errorDetail
                       });
-                      message.warning(`分支 ${record.branch} 创建合并请求失败：${error.message}`);
+                      message.warning(`分支 ${record.branch} 创建合并请求失败：${errorDetail}`);
                     }
                   } else {
                     const error = pushRes?.error || '推送失败';
@@ -1241,6 +1342,20 @@ export const useCreateMergeBranch = ({
                 const record = retryRecords[i];
                 const item = deferredBranchInfos.find(x => x.targetBranch === record.branch);
                 if (!item) continue;
+                // [P1-17] 兜底：只要取消标记仍在，就绝不 checkout + resetHard 重跑任何分支
+                if (aiCancelRef?.current) {
+                  results.push({
+                    success: false,
+                    sourceBranch: currentBranch,
+                    targetBranch: item.targetBranch,
+                    mergeBranch: item.mergeBranchName,
+                    mrUrl: '',
+                    existingMr: false,
+                    error: '已取消（未重新处理该分支）',
+                    skipped: true,
+                  });
+                  continue;
+                }
                 const opTimestamp = new Date().toISOString();
 
                 setMergeProgress(prev => ({
@@ -1280,6 +1395,7 @@ export const useCreateMergeBranch = ({
                   sourceVersion,
                   targetVersion: item.targetVersion,
                   beforePickSha: item.beforePickSha,
+                  remote: item.target?.remote || 'origin',
                   onBranchSuccess: async () => {
                     retrySucceeded = true;
                   },
@@ -1349,8 +1465,35 @@ export const useCreateMergeBranch = ({
     } catch (error) {
       const errorTimestamp = new Date().toISOString();
       console.error(`[${errorTimestamp}] [handleCreateMergeBranch] 创建合并分支失败:`, error);
-      onTaskResult?.(false, `创建合并分支失败: ${error.message}`);
-      message.error('创建合并分支失败: ' + error.message);
+
+      // [P0-4] 中途异常不能让已完成分支的结果丢失：照常打开结果弹窗展示全部明细
+      // （成功 + 失败/未处理），并上报任务状态；finally 会据此只清理推送成功的本地分支。
+      const allSucceeded = results.length > 0 && results.every(r => r.success);
+      const successCount = results.filter(r => r.success).length;
+      const failedCount = results.length - successCount;
+      console.log(`[${errorTimestamp}] [handleCreateMergeBranch] 中断时的结果统计:`, {
+        total: results.length,
+        success: successCount,
+        failed: failedCount
+      });
+      if (results.length > 0) {
+        setMergeResultModal({
+          visible: true,
+          success: allSucceeded,
+          results: [...results]
+        });
+        message.error(
+          `创建合并分支失败: ${error.message}（已完成 ${results.length} 项：成功 ${successCount} 个，失败 ${failedCount} 个，详见结果）`
+        );
+      } else {
+        message.error('创建合并分支失败: ' + error.message);
+      }
+      onTaskResult?.(
+        false,
+        results.length > 0
+          ? `创建合并分支中断: ${error.message}（成功 ${successCount} 个，失败 ${failedCount} 个）`
+          : `创建合并分支失败: ${error.message}`
+      );
       setMergeProgress(prev => ({
         ...prev,
         visible: false
@@ -1370,18 +1513,31 @@ export const useCreateMergeBranch = ({
       }
       
       // 2. 清理本地分支（只删除本地，保留远程）
+      // [P0-4] 只删除「推送成功」的本地分支：以 results 中该分支 success === true 的记录为准。
+      // 推送失败 / MR 创建失败 / 冲突未处理 / 已取消分支一律保留在本地并打印日志，便于用户手工处理，
+      // 避免一处失败导致整批本地合并分支（包括已处理好的）被 finally 清空。
       if (createdBranches.length > 0) {
+        const succeededBranches = new Set(
+          results.filter(r => r.success === true).map(r => r.mergeBranch).filter(Boolean)
+        );
         console.log(`[${cleanupTimestamp}] [handleCreateMergeBranch] 开始清理本地分支:`, createdBranches);
+        console.log(`[${cleanupTimestamp}] [handleCreateMergeBranch] 推送成功的分支（可安全删除本地）:`, [...succeededBranches]);
         for (const branchName of createdBranches) {
           try {
-            // 确保不在要删除的分支上
-            if (originalBranch && branchName !== originalBranch) {
-              const result = await window.electronAPI.git.deleteLocalBranch(branchName, true);
-              if (result.success) {
-                console.log(`[${cleanupTimestamp}] [handleCreateMergeBranch] 成功删除本地分支: ${branchName}`);
-              } else {
-                console.warn(`[${cleanupTimestamp}] [handleCreateMergeBranch] 删除本地分支 ${branchName} 失败:`, result.error);
-              }
+            // 与原有逻辑一致：无法确认原始分支（或已在其上）时不删除，避免误删当前分支
+            if (!originalBranch || branchName === originalBranch) {
+              console.log(`[${cleanupTimestamp}] [handleCreateMergeBranch] 跳过本地分支 ${branchName}（当前分支或原始分支未知）`);
+              continue;
+            }
+            if (!succeededBranches.has(branchName)) {
+              console.log(`[${cleanupTimestamp}] [handleCreateMergeBranch] 分支 ${branchName} 未推送成功或未处理，保留本地分支供手工处理`);
+              continue;
+            }
+            const result = await window.electronAPI.git.deleteLocalBranch(branchName, true);
+            if (result.success) {
+              console.log(`[${cleanupTimestamp}] [handleCreateMergeBranch] 成功删除本地分支: ${branchName}`);
+            } else {
+              console.warn(`[${cleanupTimestamp}] [handleCreateMergeBranch] 删除本地分支 ${branchName} 失败:`, result.error);
             }
           } catch (error) {
             console.error(`[${cleanupTimestamp}] [handleCreateMergeBranch] 删除本地分支 ${branchName} 时出错:`, error.message);
@@ -1394,16 +1550,17 @@ export const useCreateMergeBranch = ({
       // 兜底：异常/提前返回时确保全程复用的 AI 进度弹窗不会残留
       setAiResolve(prev => ({ ...prev, visible: false }));
       
-      // 如果之前自动 stash 了未提交的更改，现在恢复
-      if (stashed) {
-        console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 恢复之前 stash 的更改`);
+      // [P1-1] 如果本次自动 stash 了未提交的更改，按创建时拿到的 stashRef 精确恢复
+      // （restoreStashedChanges 会校验 refs/stash 是否仍为该引用，并统一处理提示/异常）
+      if (stashRef) {
+        console.log(`[${new Date().toISOString()}] [handleCreateMergeBranch] 恢复之前 stash 的更改: ${stashRef}`);
         try {
-          await window.electronAPI.git.stashPop();
-          message.info('已恢复之前暂存的更改');
+          await restoreStashedChanges(stashRef);
         } catch (error) {
-          console.error(`[${new Date().toISOString()}] [handleCreateMergeBranch] 恢复 stash 失败:`, error);
+          console.error(`[${new Date().toISOString()}] [handleCreateMergeBranch] 恢复 stash 异常:`, error);
           message.warning('恢复暂存的更改失败，请手动处理');
         }
+        stashRef = null;
       }
       
       await loadBranches();

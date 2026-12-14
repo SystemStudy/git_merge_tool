@@ -16,11 +16,21 @@
  * cwd 为空时原样返回全局 API（串行/手动模式行为不变）。
  */
 
+/**
+ * 不接受 cwd 参数的方法：调用时禁止自动追加 cwd。
+ *
+ * stash 类方法（stashCreate/stashPop）在主进程 handler 与 preload 签名里都没有 cwd 参数，
+ * 若统一追加 cwd，stashPop 的 cwd 会被当成 expectedRef 传给主进程，
+ * 主进程校验 refs/stash 与该值不一致后拒绝 pop —— 表现为「自动暂存后永远恢复不了」。
+ * 因此这些方法保持原样直接调用（作用域仍是主仓库，与主进程实现一致）。
+ */
+const NO_CWD_METHODS = new Set(['stashCreate', 'stashPop']);
+
 /** 兜底方法名：即使运行时无法枚举 contextBridge 对象的属性，也能覆盖到 */
 const FALLBACK_METHODS = [
   'bootstrap',
   'getBranches', 'getCurrentBranch', 'getCommits', 'getAllCommits', 'getUserConfig',
-  'fetch', 'pull', 'forceSyncBranch', 'resolvePushTarget', 'checkout', 'cherryPick', 'push',
+  'fetch', 'pull', 'forceSyncBranch', 'checkout', 'cherryPick', 'push',
   'createBranch', 'deleteLocalBranch', 'deleteRemoteBranch', 'hasUncommittedChanges',
   'getUnmergedFiles', 'checkHasNewCommits', 'stashCreate', 'stashPop', 'getRemoteUrl',
   'commitExists', 'checkCommitsInBranch', 'cherryPickSingle', 'cherryPickContinue',
@@ -64,6 +74,11 @@ export function createScopedGitApi(cwd) {
   for (const key of collectMethodNames(base)) {
     const value = base[key];
     if (typeof value !== 'function') continue;
+    if (NO_CWD_METHODS.has(key)) {
+      // 这些方法没有 cwd 参数，显式不做参数注入（否则 cwd 会变成业务参数）
+      scoped[key] = (...args) => value(...args);
+      continue;
+    }
     // 统一在参数末尾追加 cwd：主进程按位置取参，多余实参会被忽略，
     // 因此不需要为每个方法维护一份「是否需要 cwd」的清单
     scoped[key] = (...args) => value(...args, cwd);

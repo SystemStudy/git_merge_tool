@@ -1011,31 +1011,6 @@ export function CherryPickProgressModal({ cherryPickProgress }) {
 }
 
 /**
- * 刷新加载 Modal（远程 fetch 单次操作，无分步进度，用 Spin 展示 loading）
- */
-export function RefreshLoadingModal({ visible }) {
-  return (
-    <Modal
-      title="刷新远程提交记录"
-      open={visible}
-      closable={false}
-      footer={null}
-      maskClosable={false}
-      width={600}
-      zIndex={1000}
-      className="merge-progress-modal"
-    >
-      <div style={{ padding: '32px 0', textAlign: 'center' }}>
-        <Spin size="large" />
-        <div style={{ marginTop: 20, color: 'var(--app-accent)', fontSize: 16, fontWeight: 500 }}>
-          正在同步远程仓库分支提交内容...
-        </div>
-      </div>
-    </Modal>
-  );
-}
-
-/**
  * CherryPick 结果 Modal
  */
 export function CherryPickResultModal({ cherryPickResultModal, setCherryPickResultModal, projectName }) {
@@ -1612,9 +1587,11 @@ export function ForcePushModal({
 /**
  * 合并提交（压缩）弹窗。
  * 提交信息默认取最早的一条选中提交，描述默认取其余选中提交的标题。
+ * 目标分支不是仓库当前分支时（switchNeeded），额外提示会先切换、完成后自动切回。
  */
 export function SquashCommitsModal({
   open, count, title, description, loading,
+  switchNeeded, targetBranch, switchBackBranch,
   onChangeTitle, onChangeDescription, onOk, onCancel,
 }) {
   return (
@@ -1634,6 +1611,14 @@ export function SquashCommitsModal({
       <div style={{ marginBottom: 16, fontSize: 12, lineHeight: 1.7, color: 'var(--app-text-secondary)' }}>
         将把选中的 {count} 条提交压缩为一条本地提交（仅改写本地历史，不会自动推送）。
       </div>
+      {switchNeeded ? (
+        <div style={{ marginBottom: 16, fontSize: 12, lineHeight: 1.7, color: 'var(--app-text-secondary)' }}>
+          合并时会先切换到分支{' '}
+          <b style={{ color: 'var(--app-text)' }}>{targetBranch}</b>，完成后自动切回原分支{' '}
+          <b style={{ color: 'var(--app-text)' }}>{switchBackBranch}</b>。
+          请保持工作区没有未提交的改动，否则会中止本次操作。
+        </div>
+      ) : null}
       <div style={{ marginBottom: 8, fontWeight: 500 }}>提交信息</div>
       <Input
         value={title}

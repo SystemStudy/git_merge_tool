@@ -33,13 +33,21 @@ import {
   BranchSwitcherModal,
   SquashCommitsModal,
   ForcePushModal,
-  RefreshLoadingModal,
 } from './ProgressModals';
 import { useDetectOperations } from '../hooks/useDetectOperations';
 import { useCherryPickAndPush } from '../hooks/useCherryPickAndPush';
 import { useCreateMergeBranch } from '../hooks/useCreateMergeBranch';
 
 const { Header, Content } = Layout;
+
+// 指定分支合并的默认目标仓库：origin 优先（需求默认选中 origin），
+// 当前项目没有 origin 时退回远程仓库列表中的第一个。
+const pickTargetRemote = (list, current) => {
+  const names = (list || []).map((item) => item.name);
+  if (current && names.includes(current)) return current;
+  if (names.includes('origin')) return 'origin';
+  return names[0] || '';
+};
 
 const MainWorkspace = ({
   project,
@@ -55,10 +63,23 @@ const MainWorkspace = ({
   const [commits, setCommits] = useState([]);
   const [selectedCommits, setSelectedCommits] = useState([]);
   const [selectedTargetBranches, setSelectedTargetBranches] = useState([]);
-  const [customBranchInputs, setCustomBranchInputs] = useState(['']); // 指定分支合并模式的动态分支输入
+  // 指定分支合并：目标仓库（默认 origin，其它远程仓库为候选项）与所选仓库的分支列表。
+  // 目标分支只能从所选仓库的分支里多选，切换仓库时清空已选分支。
+  const [targetRemote, setTargetRemote] = useState('origin');
+  const [remotes, setRemotes] = useState([]);
+  const [remotesLoading, setRemotesLoading] = useState(false);
+  const [remoteBranches, setRemoteBranches] = useState([]);
+  const [remoteBranchesLoading, setRemoteBranchesLoading] = useState(false);
+  const [remoteBranchesSource, setRemoteBranchesSource] = useState('');
+  const [remoteBranchesError, setRemoteBranchesError] = useState('');
   const [mergeType, setMergeType] = useState('bug');
   const [loading, setLoading] = useState(false); // 遴选 / 创建合并分支操作时的按钮 loading 态
-  const [refreshing, setRefreshing] = useState(false); // 刷新 / 加载提交内容时的弹窗 loading 态
+  // 提交列表加载/刷新时的 loading 态（切换查看分支、刷新远程提交记录等都会用到）
+  const [refreshing, setRefreshing] = useState(false);
+  // 「刷新远程提交记录」按钮自己的 loading：只在点击该按钮触发的流程中为 true。
+  // 不能直接复用上面的 refreshing——切换分支时 loadCommits 也会把它置为 true，
+  // 否则一切换分支刷新按钮就跟着转圈（本次问题的根因）。
+  const [remoteRefreshing, setRemoteRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [settings, setSettings] = useState({});
   const [repoManagerVisible, setRepoManagerVisible] = useState(false);
@@ -66,22 +87,34 @@ const MainWorkspace = ({
   const [debouncedSearchText, setDebouncedSearchText] = useState('');
   const [showMyCommits, setShowMyCommits] = useState(false);
   const [allCommits, setAllCommits] = useState([]);
-  const allCommitsLoadedRef = useRef(false);
+  // 搜索全量提交拉取中：只影响提交列表内的 loading 占位，不阻塞其它区域
+  const [searchLoading, setSearchLoading] = useState(false);
+  // 全量提交缓存（搜索用）：{ branch, commits }，同一分支重复搜索时不再全量拉取
+  const allCommitsCacheRef = useRef({ branch: '', commits: null });
+  // 全量提交请求序号：响应返回时序号不一致说明已被后续请求/刷新取代，丢弃避免旧数据覆盖
+  const allCommitsRequestIdRef = useRef(0);
   const isRefreshingRef = useRef(false);
-  const searchHasLoadedRef = useRef(false);
   const searchDebouncerRef = useRef(null);
   const loadedViewBranchRef = useRef(null); // 记录已加载 commits 的分支；相同则跳过 viewBranch useEffect 重复加载，避免进入项目（StrictMode 双挂载）时刷新弹窗闪现
+  // 清空全量提交缓存并作废在途请求（分支切换 / 刷新 / 提交历史变更时调用）
+  const clearAllCommitsCache = useCallback(() => {
+    allCommitsCacheRef.current = { branch: '', commits: null };
+    allCommitsRequestIdRef.current += 1;
+    setSearchLoading(false);
+  }, []);
   const [initialized, setInitialized] = useState(false);
   // 首屏数据加载中：只在提交列表内显示 loading，不再遮挡整个工作区
   const [initialLoading, setInitialLoading] = useState(true);
   // 合并提交（压缩选中提交）弹窗状态
   const [squashModal, setSquashModal] = useState({
     visible: false, count: 0, title: '', description: '', shas: [],
+    // 目标分支 / 是否需要在合并前临时切换分支 / 操作前仓库当前分支（合并后切回它）
+    branch: '', switchNeeded: false, originalBranch: '',
     remotePushed: false, remote: '', remoteBranch: '', remoteRef: '',
   });
   const [squashing, setSquashing] = useState(false);
   // 强制推送远程分支弹窗（合并提交成功后，远程已有旧历史时询问）
-  const [forcePushModal, setForcePushModal] = useState({ visible: false, input: '', remoteRef: '', loading: false });
+  const [forcePushModal, setForcePushModal] = useState({ visible: false, input: '', branch: '', remoteRef: '', loading: false });
   // 首屏加载只发起一次（StrictMode 下 effect 会执行两次）
   const initStartedRef = useRef(false);
   // 分支列表懒加载：缓存已取到的列表与进行中的请求
@@ -101,6 +134,28 @@ const MainWorkspace = ({
   // 记录已处理的 refreshToken：首次挂载（值相等）不触发刷新，仅页签重新进入时触发
   const lastRefreshTokenRef = useRef(refreshToken);
 
+  // 点击「刷新远程提交记录」时探测远程是否有更新：ls-remote 只读 ref 广告，
+  // 不执行 fetch、不下载对象；8 秒超时或失败按「无法判断」返回，由调用方回退为直接 fetch。
+  const probeRemoteUpdate = useCallback(async (branch) => {
+    if (!branch) return { checked: false };
+    let timer = null;
+    try {
+      const timeoutPromise = new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('探测远程分支超时')), 8000);
+      });
+      const result = await Promise.race([
+        window.electronAPI.git.checkRemoteUpdate({ branch }),
+        timeoutPromise,
+      ]);
+      return result || { checked: false };
+    } catch (error) {
+      console.warn('[probeRemoteUpdate] 探测远程更新失败:', error.message);
+      return { checked: false, error: error.message };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }, []);
+
   // 防抖搜索：延迟500ms再触发过滤，避免每输入一个字符就触发重新渲染
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -108,16 +163,6 @@ const MainWorkspace = ({
     }, 500);
     return () => clearTimeout(timer);
   }, [searchText]);
-
-  // custom 模式：自动将 customBranchInputs 同步到 selectedTargetBranches（去重、trim、去空）
-  useEffect(() => {
-    if (mergeType === 'custom') {
-      const validBranches = [...new Set(
-        customBranchInputs.map(b => b.trim()).filter(Boolean)
-      )];
-      setSelectedTargetBranches(validBranches);
-    }
-  }, [customBranchInputs, mergeType]);
 
   const [currentUser, setCurrentUser] = useState({ name: '', email: '' });
   const [hasMoreCommits, setHasMoreCommits] = useState(true);
@@ -159,9 +204,9 @@ const MainWorkspace = ({
   
   // ---------------- 任务状态（左侧工作区状态灯） ----------------
 
-  // 正在执行的任务：遴选推送 / 创建合并分支（loading）+ 三种检测
+  // 正在执行的任务：遴选推送 / 创建合并分支（loading）+ 三种检测 + 合并提交（可能临时切换分支）
   const isTaskRunning = Boolean(
-    loading || conflictDetecting || changeDetecting || versionDetecting
+    loading || conflictDetecting || changeDetecting || versionDetecting || squashing
   );
   // 本次任务是否已经上报过最终结果（成功/失败）；用于区分「完成」与「用户取消」
   const taskResultReportedRef = useRef(false);
@@ -234,13 +279,16 @@ const MainWorkspace = ({
 
   // 优化：使用 useCallback 缓存选择切换函数，并添加性能监控
   const toggleCommitSelection = useCallback((hash) => {
+    if (!hash) return;
     const startTime = performance.now();
     const wasSelected = selectedCommitsRef.current.has(hash);
     
     if (wasSelected) {
       setSelectedCommits(prev => prev.filter(h => h !== hash));
     } else {
-      setSelectedCommits(prev => [...prev, hash]);
+      // 去重防御：即使事件被触发多次（如行点击与复选框冒泡同时到达），
+      // 同一 hash 也只追加一次，避免 selectedCommits 出现重复 hash
+      setSelectedCommits(prev => (prev.includes(hash) ? prev : [...prev, hash]));
     }
     
     // 使用 requestAnimationFrame 测量实际渲染时间
@@ -511,7 +559,8 @@ const MainWorkspace = ({
       try {
         // 一次 IPC 取回首屏所需数据：主进程内部并发执行 git 命令，
         // 替代原先 settings / 用户配置 / 分支 / 当前分支 / 提交 的串行请求。
-        // 分支列表首屏用不到，按需懒加载（打开切换弹窗 / 指定分支合并时再取）。
+        // 分支列表首屏用不到，按需懒加载（打开分支切换弹窗时再取；
+        // 指定分支合并的目标分支来自目标仓库，不使用这份列表）。
         const data = await window.electronAPI.git.bootstrap();
 
         if (data?.settings) setSettings(data.settings);
@@ -573,7 +622,8 @@ const MainWorkspace = ({
       loadedViewBranchRef.current = viewBranch;
       setSelectedCommits([]);
       loadCommits(viewBranch, true);
-      allCommitsLoadedRef.current = false;
+      // 查看分支已切换：旧分支的全量提交缓存不再可用
+      clearAllCommitsCache();
       setAllCommits([]);
     } else {
       console.log(`[${timestamp}] [useEffect commits] 条件不满足，跳过加载`);
@@ -598,7 +648,7 @@ const MainWorkspace = ({
     }
   };
 
-  // 分支列表懒加载：首屏不请求，打开分支切换弹窗 / 使用「指定分支合并」时再取
+  // 分支列表懒加载：首屏不请求，打开分支切换弹窗时再取
   const ensureBranches = useCallback(async () => {
     if (branchesRef.current.length > 0) return branchesRef.current;
     if (!branchesRequestRef.current) {
@@ -622,6 +672,144 @@ const MainWorkspace = ({
     }
     return branchesRequestRef.current;
   }, []);
+
+  // ---------------- 指定分支合并：目标仓库 / 目标分支 ----------------
+
+  // 异步回调里读取最新目标仓库，避免闭包拿到旧值
+  const targetRemoteRef = useRef(targetRemote);
+  targetRemoteRef.current = targetRemote;
+  // 远程仓库请求复用（避免重复触发 getRemotes）
+  const remotesRequestRef = useRef(null);
+  // 远程分支请求序号：响应返回时序号不一致说明已被后续请求取代，丢弃避免旧数据覆盖
+  const remoteBranchesRequestIdRef = useRef(0);
+  // 已成功读取分支列表的仓库名：重复进入「指定分支合并」时不必重新查询
+  const loadedRemoteBranchesRef = useRef('');
+
+  // 读取当前项目的全部远程仓库（含 origin）
+  const loadRemotes = useCallback(async () => {
+    if (!remotesRequestRef.current) {
+      setRemotesLoading(true);
+      remotesRequestRef.current = window.electronAPI.git.getRemotes()
+        .then((list) => ({ ok: true, list: Array.isArray(list) ? list : [] }))
+        .catch((error) => {
+          console.error('[loadRemotes] 加载远程仓库失败:', error);
+          message.error('加载远程仓库失败: ' + (error.message || error));
+          return { ok: false, list: [] };
+        })
+        .finally(() => {
+          remotesRequestRef.current = null;
+          setRemotesLoading(false);
+        });
+    }
+
+    const result = await remotesRequestRef.current;
+    // 读取失败时保留已加载的仓库与当前选择（避免一次网络抖动把选择清掉），
+    // 由调用方按空列表提前返回
+    if (!result?.ok) return [];
+
+    setRemotes(result.list);
+    const next = pickTargetRemote(result.list, targetRemoteRef.current);
+    setTargetRemote(next);
+    if (!next) {
+      setRemoteBranches([]);
+      setRemoteBranchesSource('');
+      setRemoteBranchesError('');
+      loadedRemoteBranchesRef.current = '';
+    }
+    return result.list;
+  }, []);
+
+  // 读取指定远程仓库的分支（先实时查远程，失败回退本地远程跟踪引用）
+  const loadRemoteBranches = useCallback(async (remoteName) => {
+    const requestId = remoteBranchesRequestIdRef.current + 1;
+    remoteBranchesRequestIdRef.current = requestId;
+
+    if (!remoteName) {
+      setRemoteBranches([]);
+      setRemoteBranchesSource('');
+      setRemoteBranchesError('');
+      loadedRemoteBranchesRef.current = '';
+      return [];
+    }
+
+    setRemoteBranchesLoading(true);
+    setRemoteBranchesError('');
+    try {
+      const result = await window.electronAPI.git.getRemoteBranches(remoteName);
+      // 已被后续请求（切换仓库 / 再次刷新）取代，丢弃本次结果
+      if (remoteBranchesRequestIdRef.current !== requestId) return [];
+
+      if (result?.success) {
+        const list = Array.isArray(result.branches) ? result.branches : [];
+        loadedRemoteBranchesRef.current = remoteName;
+        setRemoteBranches(list);
+        setRemoteBranchesSource(result.source || 'remote');
+        // 目标分支只能来自所选仓库：刷新后移除已不在该仓库的分支
+        setSelectedTargetBranches(prev => prev.filter(branch => list.includes(branch)));
+        return list;
+      }
+
+      // 读取失败：同一仓库的旧列表保留（配合错误提示），切换仓库后的失败则清空，
+      // 避免把上一个仓库的分支当成新仓库的可选分支
+      if (loadedRemoteBranchesRef.current !== remoteName) {
+        setRemoteBranches([]);
+        setSelectedTargetBranches([]);
+      }
+      setRemoteBranchesSource('');
+      setRemoteBranchesError(result?.error || '读取远程仓库分支失败');
+      return [];
+    } catch (error) {
+      if (remoteBranchesRequestIdRef.current === requestId) {
+        if (loadedRemoteBranchesRef.current !== remoteName) {
+          setRemoteBranches([]);
+          setSelectedTargetBranches([]);
+        }
+        setRemoteBranchesSource('');
+        setRemoteBranchesError(error.message || '读取远程仓库分支失败');
+      }
+      return [];
+    } finally {
+      if (remoteBranchesRequestIdRef.current === requestId) {
+        setRemoteBranchesLoading(false);
+      }
+    }
+  }, []);
+
+  // 切到「指定分支合并」时按需准备目标仓库与分支列表（已加载过的仓库不重复查询）
+  const ensureCustomTargets = useCallback(async () => {
+    // 每次都重新读取远程仓库（一条 git remote 命令）：仓库管理里增删仓库后
+    // 再次进入「指定分支合并」即可看到最新的候选项
+    const list = await loadRemotes();
+    const next = pickTargetRemote(list, targetRemoteRef.current);
+    if (!next) return;
+    if (loadedRemoteBranchesRef.current === next) return;
+    await loadRemoteBranches(next);
+  }, [loadRemotes, loadRemoteBranches]);
+
+  // 手动刷新：重新读取远程仓库与所选仓库的分支
+  const refreshCustomTargets = useCallback(async () => {
+    const list = await loadRemotes();
+    const next = pickTargetRemote(list, targetRemoteRef.current);
+    if (!next) return;
+    // 原仓库已不存在：目标仓库被切换，已选分支属于旧仓库，清空后重新选择
+    if (next !== targetRemoteRef.current) {
+      setSelectedTargetBranches([]);
+      loadedRemoteBranchesRef.current = '';
+    }
+    await loadRemoteBranches(next);
+  }, [loadRemotes, loadRemoteBranches]);
+
+  // 切换目标仓库：已选分支属于原仓库，必须清空后重新读取新仓库的分支
+  const handleTargetRemoteChange = useCallback((nextRemote) => {
+    if (!nextRemote || nextRemote === targetRemoteRef.current) return;
+    setTargetRemote(nextRemote);
+    setSelectedTargetBranches([]);
+    loadedRemoteBranchesRef.current = '';
+    setRemoteBranches([]);
+    setRemoteBranchesSource('');
+    setRemoteBranchesError('');
+    loadRemoteBranches(nextRemote);
+  }, [loadRemoteBranches]);
 
   // 打开分支切换弹窗：立即弹出（列表内显示加载中），分支列表在后台加载/预取
   const openBranchSwitcher = () => {
@@ -730,23 +918,33 @@ const MainWorkspace = ({
   const closeSquashModal = useCallback(() => {
     setSquashModal({
       visible: false, count: 0, title: '', description: '', shas: [],
+      branch: '', switchNeeded: false, originalBranch: '',
       remotePushed: false, remote: '', remoteBranch: '', remoteRef: '',
     });
   }, []);
 
-  // 打开弹窗：默认标题取最早的一条选中提交，描述取其余选中提交的标题
+  // 打开弹窗：默认标题取最早的一条选中提交，描述取其余选中提交的标题。
+  //
+  // 合并提交支持目标分支不是仓库当前分支（用户通过「切换分支」仅切换了查看视图）：
+  // 主进程会先 checkout 到目标分支、压缩完成后自动切回操作前的分支。
+  // 因此这里不再要求 viewBranch === currentBranch，只在跨分支时让用户确认。
   const handleOpenSquashModal = useCallback(async () => {
     if (selectedCommits.length < 2) {
       message.warning('请至少选择两条提交');
       return;
     }
-    if (loading || conflictDetecting || changeDetecting || versionDetecting) {
+    if (isTaskRunning) {
       message.warning('当前有任务正在执行，请等待完成后再合并提交');
       return;
     }
-    // 历史改写只对已 checkout 的分支生效
-    if (!viewBranch || viewBranch !== currentBranch) {
-      message.warning('合并提交会改写历史，请先切换到该分支（当前仅为查看）后再操作');
+    if (!viewBranch) {
+      message.warning('请先选择要合并提交的分支');
+      return;
+    }
+    // 合并后必须能切回操作前的分支；分离 HEAD 状态下没有可回退的分支名
+    const switchNeeded = viewBranch !== currentBranch;
+    if (switchNeeded && !currentBranch) {
+      message.warning('当前处于分离 HEAD 状态，无法在合并后自动切回原分支，请先检出一个分支后再操作');
       return;
     }
 
@@ -760,7 +958,7 @@ const MainWorkspace = ({
 
     const headHash = commits[0]?.hash;
     if (!headHash || ordered[0].hash !== headHash) {
-      message.warning('合并提交需要包含当前分支最新的提交（列表最上方），请重新选择');
+      message.warning('合并提交需要包含该分支最新的提交（列表最上方），请重新选择');
       return;
     }
 
@@ -776,14 +974,31 @@ const MainWorkspace = ({
       }
     }
 
-    // 前置检测：选中的提交是否已经推送到远程仓库
+    // 前置检测：选中的提交是否已经推送到目标分支对应的远程仓库
     let pushStatus = null;
     try {
       pushStatus = await window.electronAPI.git.getBranchPushStatus({
+        branch: viewBranch,
         shas: ordered.map((commit) => commit.hash),
       });
     } catch (error) {
       console.warn('[handleOpenSquashModal] 检测远程分支状态失败:', error.message);
+    }
+
+    // 目标分支不是当前分支：明确告知会临时切换、完成后自动切回
+    if (switchNeeded) {
+      const proceed = await new Promise((resolve) => {
+        modal.confirm({
+          title: '将在其他分支上合并提交',
+          content: `合并提交需要先切换到 ${viewBranch}，完成后会自动切回当前分支 ${currentBranch}。`
+            + '工作区存在未提交的改动时会中止操作。是否继续？',
+          okText: '继续合并',
+          cancelText: '取消',
+          onOk: () => resolve(true),
+          onCancel: () => resolve(false),
+        });
+      });
+      if (!proceed) return;
     }
 
     if (pushStatus?.pushed) {
@@ -809,15 +1024,15 @@ const MainWorkspace = ({
       title: earliest.message || '',
       description: others.map((commit) => commit.message || '').filter(Boolean).join('\n'),
       shas: ordered.map((commit) => commit.hash),
+      branch: viewBranch,
+      switchNeeded,
+      originalBranch: currentBranch,
       remotePushed: Boolean(pushStatus?.pushed),
       remote: pushStatus?.remote || '',
       remoteBranch: pushStatus?.remoteBranch || '',
       remoteRef: pushStatus?.remoteRef || '',
     });
-  }, [
-    selectedCommits, filteredCommits, commits, viewBranch, currentBranch,
-    loading, conflictDetecting, changeDetecting, versionDetecting,
-  ]);
+  }, [selectedCommits, filteredCommits, commits, viewBranch, currentBranch, isTaskRunning]);
 
   const handleConfirmSquash = useCallback(async () => {
     const title = squashModal.title.trim();
@@ -826,10 +1041,12 @@ const MainWorkspace = ({
       return;
     }
 
+    // 目标分支在打开弹窗时固定下来，避免期间 currentBranch / viewBranch 变化导致操作错位
+    const targetBranch = squashModal.branch || viewBranch;
     setSquashing(true);
     try {
       const result = await window.electronAPI.git.squashCommits({
-        branch: viewBranch,
+        branch: targetBranch,
         shas: squashModal.shas,
         title,
         description: squashModal.description.trim(),
@@ -837,27 +1054,41 @@ const MainWorkspace = ({
 
       if (!result?.success) {
         message.error('合并提交失败: ' + (result?.error || '未知错误'));
+        // 主进程可能已经临时切换过分支：无论成功失败都重读仓库真实当前分支
+        await loadCurrentBranch();
         return;
       }
 
-      message.success(`已压缩为一条提交（${(result.newHead || '').slice(0, 8)}）`);
+      const headText = (result.newHead || '').slice(0, 8);
+      if (result.switchedBack === false) {
+        // 压缩已完成但没能切回：必须让用户知道仓库停留在目标分支上
+        message.warning(
+          result.warning || `已压缩为一条提交（${headText}），但自动切回原分支失败，请手动切换回原分支`
+        );
+      } else if (result.switched) {
+        message.success(`已压缩为一条提交（${headText}），已切回原分支 ${result.originalBranch}`);
+      } else {
+        message.success(`已压缩为一条提交（${headText}）`);
+      }
       const needForcePush = Boolean(squashModal.remotePushed);
+      const forcePushRemoteRef = squashModal.remoteRef;
       closeSquashModal();
       setSelectedCommits([]);
       // 历史已改写：清空搜索/全量缓存，重读当前分支与提交列表
       setSearchText('');
       setShowMyCommits(false);
       setAllCommits([]);
-      allCommitsLoadedRef.current = false;
+      clearAllCommitsCache();
       await loadCurrentBranch();
-      await loadCommits(viewBranch, true, false);
+      await loadCommits(targetBranch, true, false);
 
       // 远程已有这段提交：询问是否强制推送，保持远程与本地一致
       if (needForcePush) {
         setForcePushModal({
           visible: true,
           input: '',
-          remoteRef: squashModal.remoteRef,
+          branch: targetBranch,
+          remoteRef: forcePushRemoteRef,
           loading: false,
         });
       }
@@ -869,12 +1100,12 @@ const MainWorkspace = ({
     // loadCurrentBranch / loadCommits 每次渲染都会重建，这里只在确认动作里调用，
     // 不把它们放进依赖，避免 useCallback 每轮都变化
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [squashModal, viewBranch, closeSquashModal]);
+  }, [squashModal, viewBranch, closeSquashModal, clearAllCommitsCache]);
 
   // ---------------- 强制推送远程分支 ----------------
 
   const closeForcePushModal = useCallback(() => {
-    setForcePushModal({ visible: false, input: '', remoteRef: '', loading: false });
+    setForcePushModal({ visible: false, input: '', branch: '', remoteRef: '', loading: false });
   }, []);
 
   const handleConfirmForcePush = useCallback(async () => {
@@ -884,7 +1115,10 @@ const MainWorkspace = ({
     }
     setForcePushModal((prev) => ({ ...prev, loading: true }));
     try {
-      const result = await window.electronAPI.git.forcePushBranch({ branch: viewBranch });
+      // 强制推送弹窗记录的是合并提交的目标分支；它可能不是仓库当前分支
+      const result = await window.electronAPI.git.forcePushBranch({
+        branch: forcePushModal.branch || viewBranch,
+      });
       if (!result?.success) {
         message.error('强制推送失败: ' + (result?.error || '未知错误'));
         setForcePushModal((prev) => ({ ...prev, loading: false }));
@@ -898,28 +1132,68 @@ const MainWorkspace = ({
     }
   }, [forcePushModal, viewBranch, closeForcePushModal]);
 
-  // 搜索防抖：统一处理防抖 + IPC 调用，用户暂停输入 300ms 后才触发
+  // 搜索：用户暂停输入 600ms 后才拉取全量提交（最多 10000 条），避免每个停顿都全量 IPC。
+  // 命中「同分支缓存」时本地立即复用（无需防抖与请求）；请求带序号，过期响应
+  // （分支已切换 / 缓存已清 / 更新的请求已发出）一律丢弃，避免旧结果覆盖新数据。
   useEffect(() => {
-    if (searchHasLoadedRef.current) {
-      searchHasLoadedRef.current = false;
-    }
     if (searchDebouncerRef.current) {
       clearTimeout(searchDebouncerRef.current);
     }
+    const keyword = searchText;
+    if (!keyword) {
+      // 清空搜索：回到分页数据源，释放全量列表并复位 loading
+      setSearchLoading(false);
+      setAllCommits((prev) => (prev.length > 0 ? [] : prev));
+      return undefined;
+    }
+
+    const currentBranch = viewBranchRef.current;
+    const cached = allCommitsCacheRef.current;
+    // 缓存命中：纯本地数据，直接复用，不再发起 IPC
+    if (currentBranch && cached.branch === currentBranch && Array.isArray(cached.commits)) {
+      setSearchLoading(false);
+      setAllCommits(cached.commits);
+      return undefined;
+    }
+
+    // 缓存未命中：先进入加载态，避免防抖期间过滤结果为空时短暂显示「暂无提交记录」
+    setSearchLoading(true);
     searchDebouncerRef.current = setTimeout(async () => {
-      const activeSearch = searchText;
-      if (activeSearch && viewBranch && !searchHasLoadedRef.current) {
-        searchHasLoadedRef.current = true;
-        try {
-          const all = await window.electronAPI.git.getAllCommits(viewBranch);
-          setAllCommits(all || []);
-        } catch (error) {
+      const branch = viewBranchRef.current;
+      if (!branch) {
+        setSearchLoading(false);
+        return;
+      }
+
+      // 防御：防抖期间缓存可能已被其它路径（另一关键词 / 刷新）填充
+      const cache = allCommitsCacheRef.current;
+      if (cache.branch === branch && Array.isArray(cache.commits)) {
+        setAllCommits(cache.commits);
+        setSearchLoading(false);
+        return;
+      }
+
+      const requestId = allCommitsRequestIdRef.current + 1;
+      allCommitsRequestIdRef.current = requestId;
+      setSearchLoading(true);
+      try {
+        const all = await window.electronAPI.git.getAllCommits(branch);
+        // 请求序号或查看分支已变化：本次结果已过期，丢弃
+        if (allCommitsRequestIdRef.current !== requestId) return;
+        if (viewBranchRef.current !== branch) return;
+        const commitsAll = Array.isArray(all) ? all : [];
+        allCommitsCacheRef.current = { branch, commits: commitsAll };
+        setAllCommits(commitsAll);
+      } catch (error) {
+        if (allCommitsRequestIdRef.current === requestId) {
           console.error('获取全部提交失败:', error);
         }
-      } else if (!activeSearch) {
-        searchHasLoadedRef.current = false;
+      } finally {
+        if (allCommitsRequestIdRef.current === requestId) {
+          setSearchLoading(false);
+        }
       }
-    }, 300);
+    }, 600);
     return () => clearTimeout(searchDebouncerRef.current);
   }, [searchText, viewBranch]);
 
@@ -933,7 +1207,8 @@ const MainWorkspace = ({
     // 刷新进行中，或正有操作在执行（遴选 / 创建合并分支 / 冲突、变更、版本检测）时跳过：
     // 这些操作会临时 checkout 目标分支，此刻读到的是临时分支而非仓库真实当前分支；
     // 操作结束后 hook 自身会重读当前分支与提交，状态依然是最新的
-    if (isRefreshingRef.current || loading || conflictDetecting || changeDetecting || versionDetecting) return;
+    // 合并提交（尤其跨分支时会临时 checkout）期间跳过：此刻读到的当前分支是临时的
+    if (isRefreshingRef.current || loading || conflictDetecting || changeDetecting || versionDetecting || squashing) return;
     isRefreshingRef.current = true;
     try {
       const viewedBranch = viewBranchRef.current;
@@ -961,7 +1236,8 @@ const MainWorkspace = ({
       setSearchText('');
       setShowMyCommits(false);
       setAllCommits([]);
-      allCommitsLoadedRef.current = false;
+      // 刷新后提交历史可能已变化：全量缓存与在途请求一并作废
+      clearAllCommitsCache();
 
       if (!viewedBranch) {
         // 还没有选择过查看分支（首屏）：跟随仓库当前分支
@@ -1008,26 +1284,67 @@ const MainWorkspace = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshToken]);
 
-  // 刷新远程提交记录：同步远程引用后重载分支与提交列表，不修改本地分支/工作区
+  // 刷新远程提交记录：点击时先用 ls-remote 探测当前查看分支的远程是否有更新。
+  // - 无更新：弹窗提示，不执行 fetch，也不改动当前列表/搜索状态；
+  // - 有更新（或无法判断）：fetch 当前分支所属 remote，再重载分支列表与提交；
+  // - 探测与刷新期间只让刷新按钮显示 loading，不再弹出全屏加载窗。
   const handleRefreshRemote = async () => {
     if (isRefreshingRef.current) return;
     isRefreshingRef.current = true;
     setRefreshing(true);
-    setSearchText('');
-    setShowMyCommits(false);
-    setAllCommits([]);
-    allCommitsLoadedRef.current = false;
+    setRemoteRefreshing(true);
     try {
+      const branch = viewBranchRef.current;
+      const probe = await probeRemoteUpdate(branch);
+
+      // 远程确实没有新提交：只提示，不 fetch、不改动列表
+      if (probe?.checked && !probe.hasUpdate) {
+        message.info('当前远程仓库无更新');
+        return;
+      }
+
+      // 确认远程有更新（或无法判断）：清空搜索/过滤与全量缓存，开始同步
+      setSearchText('');
+      setShowMyCommits(false);
+      setAllCommits([]);
+      clearAllCommitsCache();
+
+      const remoteName = probe?.checked && probe.remote ? probe.remote : undefined;
+      let fetchResult = null;
       try {
-        await window.electronAPI.git.fetch();
+        // 传入当前查看分支，主进程会统计本次拉取给该分支带来的新提交数
+        fetchResult = await window.electronAPI.git.fetch(remoteName, branch);
       } catch (e) {
         console.warn('[handleRefreshRemote] fetch 失败:', e.message);
         message.warning('远程同步失败: ' + e.message);
       }
-      // 分支列表与当前查看分支的提交并发刷新
+
+      // 告知用户本次成功拉取的数据量（fetch 失败时已有 warning，不再提示成功）
+      if (fetchResult?.success) {
+        const newCommits = Number(fetchResult.newCommits) || 0;
+        const updatedRefs = Number(fetchResult.updatedRefs) || 0;
+        if (newCommits > 0) {
+          message.success(
+            `已拉取 ${newCommits} 条新提交` +
+            (updatedRefs > 1 ? `，同步 ${updatedRefs} 个远程引用` : '')
+          );
+        } else if (fetchResult.initialSync) {
+          message.success('已首次同步远程分支');
+        } else if (updatedRefs > 0) {
+          message.success(`已同步 ${updatedRefs} 个远程引用（当前分支无新提交）`);
+        } else {
+          message.info('远程仓库已同步');
+        }
+      }
+
+      // 分支列表与当前查看分支的提交并发刷新。
+      // 探测/请求期间用户已切换查看分支时，提交列表交给切换逻辑自己加载，
+      // 避免用旧分支的数据覆盖新视图。
       const [list] = await Promise.all([
         window.electronAPI.git.getBranches(),
-        loadCommits(viewBranch, true, false),
+        branch && viewBranchRef.current === branch
+          ? loadCommits(branch, true, false)
+          : Promise.resolve(),
       ]);
       branchesRef.current = Array.isArray(list) ? list : [];
       setBranches(branchesRef.current);
@@ -1035,6 +1352,7 @@ const MainWorkspace = ({
       console.error('[handleRefreshRemote] 刷新远程提交记录失败:', e);
     } finally {
       setRefreshing(false);
+      setRemoteRefreshing(false);
       isRefreshingRef.current = false;
     }
   };
@@ -1044,6 +1362,8 @@ const MainWorkspace = ({
     selectedCommits,
     selectedTargetBranches,
     mergeType,
+    // 指定分支合并的推送目标由界面选中的目标仓库决定
+    targetRemote,
     currentBranch,
     currentUser,
     viewBranch,
@@ -1084,6 +1404,7 @@ const MainWorkspace = ({
     selectedCommits,
     selectedTargetBranches,
     mergeType,
+    targetRemote,
     currentBranch,
     currentUser,
     settings,
@@ -1121,6 +1442,7 @@ const MainWorkspace = ({
     selectedCommits,
     selectedTargetBranches,
     mergeType,
+    targetRemote,
     currentBranch,
     currentUser,
     findCommitByHash,
@@ -1135,6 +1457,10 @@ const MainWorkspace = ({
     setVersionDetecting,
     setVersionDetectProgress,
     setVersionDetectResultModal,
+    // 任务互斥：任一任务（遴选 / 创建合并分支 / 三种检测）进行中，
+    // 检测入口先做拦截，避免与批量操作并发执行互相打断 Git 上下文
+    // （参数名为跨文件契约 operationBusy，useDetectOperations 内按可选 prop 处理）
+    operationBusy: isTaskRunning,
     onTaskResult: reportTaskResult,
   });
 
@@ -1195,7 +1521,7 @@ const MainWorkspace = ({
           setSearchText={setSearchText}
           showMyCommits={showMyCommits}
           setShowMyCommits={setShowMyCommits}
-          loading={refreshing || initialLoading}
+          loading={refreshing || initialLoading || searchLoading}
           loadingMore={loadingMore}
           hasMoreCommits={hasMoreCommits}
           filteredCommits={filteredCommits}
@@ -1206,6 +1532,7 @@ const MainWorkspace = ({
           commitsListRef={commitsListRef}
           onClearSelection={handleClearSelection}
           onSquashCommits={handleOpenSquashModal}
+          remoteRefreshing={remoteRefreshing}
         />
 
         <OperationPanel
@@ -1213,12 +1540,21 @@ const MainWorkspace = ({
           setMergeType={setMergeType}
           selectedTargetBranches={selectedTargetBranches}
           setSelectedTargetBranches={setSelectedTargetBranches}
-          customBranchInputs={customBranchInputs}
-          setCustomBranchInputs={setCustomBranchInputs}
-          branches={branches}
-          onRequireBranches={ensureBranches}
+          // 指定分支合并：目标仓库 + 只来自该仓库的目标分支
+          targetRemote={targetRemote}
+          remotes={remotes}
+          remotesLoading={remotesLoading}
+          remoteBranches={remoteBranches}
+          remoteBranchesLoading={remoteBranchesLoading}
+          remoteBranchesSource={remoteBranchesSource}
+          remoteBranchesError={remoteBranchesError}
+          onTargetRemoteChange={handleTargetRemoteChange}
+          onRequireCustomTargets={ensureCustomTargets}
+          onRefreshCustomTargets={refreshCustomTargets}
           settings={settings}
           loading={loading}
+          // 任务互斥：检测进行中禁用批量操作按钮（workspaceHelpers 不改，由面板内 cloneElement 实现）
+          operationBusy={isTaskRunning}
           handleCherryPickAndPush={handleCherryPickAndPush}
           handleCreateMergeBranch={handleCreateMergeBranch}
           handleCreateMergeBranchAppendVersion={handleCreateMergeBranchAppendVersion}
@@ -1247,7 +1583,6 @@ const MainWorkspace = ({
       </Drawer>
 
       {/* 所有进度/结果 Modal */}
-      <RefreshLoadingModal visible={refreshing} />
       <MergeProgressModal mergeProgress={mergeProgress} />
       <MergeResultModal mergeResultModal={mergeResultModal} setMergeResultModal={setMergeResultModal} selectedCommits={selectedCommits} findCommitByHash={findCommitByHash} />
       <ConflictResolveModal
@@ -1309,6 +1644,9 @@ const MainWorkspace = ({
         title={squashModal.title}
         description={squashModal.description}
         loading={squashing}
+        switchNeeded={squashModal.switchNeeded}
+        targetBranch={squashModal.branch}
+        switchBackBranch={squashModal.originalBranch}
         onChangeTitle={(value) => setSquashModal((prev) => ({ ...prev, title: value }))}
         onChangeDescription={(value) => setSquashModal((prev) => ({ ...prev, description: value }))}
         onOk={handleConfirmSquash}

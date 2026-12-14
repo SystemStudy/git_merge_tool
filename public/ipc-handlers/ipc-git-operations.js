@@ -79,107 +79,6 @@ async function resolveBranchRemote(git, branch, override) {
   };
 }
 
-/**
- * 解析「指定分支（custom）」模式下目标分支的推送目标（远程仓库 + 远程分支名）。
- *
- * 识别顺序（越靠前越可靠）：
- *   1. 输入本身是远程跟踪引用（remotes/<remote>/<branch>）：用户已明确指定，直接采用；
- *   2. 本地分支的 upstream 配置（Fork 等工具拉取分支时由 Git 自动写入，
- *      分支名与远程不一致时也能正确识别，因为 merge 里存的是完整 ref）；
- *   3. 各远程仓库的跟踪引用中唯一存在同名分支的 remote；
- *   4. 多个 remote 都有同名分支 → ambiguous，由界面让用户选一次；
- *   5. 仍无法确定 → none，由调用方回退 origin。
- *
- * 不发起任何网络请求，全部基于本地已有引用（假定远程分支存在，存在性由后续 fetch 校验）。
- */
-async function resolvePushTarget(git, branch) {
-  const remoteNames = (await git.getRemotes()).map((r) => r.name);
-  if (remoteNames.length === 0) {
-    return {
-      ok: false,
-      source: 'no-remote',
-      candidates: [],
-      error: '当前项目未配置任何远程仓库，无法确定推送目标'
-    };
-  }
-
-  // 1. 显式的远程跟踪引用形式：remotes/<remote>/<branch>
-  const explicit = branch.match(/^remotes\/([^/]+)\/(.+)$/);
-  if (explicit && remoteNames.includes(explicit[1])) {
-    return {
-      ok: true,
-      source: 'explicit',
-      remote: explicit[1],
-      remoteBranch: explicit[2],
-      candidates: []
-    };
-  }
-
-  // 2. 本地分支的 upstream 配置
-  let upstream = null;
-  try {
-    upstream = await getBranchUpstream(git, branch);
-  } catch (e) {
-    console.debug(`[resolvePushTarget] 读取分支 ${branch} 的 upstream 失败: ${e.message}`);
-  }
-  if (upstream && remoteNames.includes(upstream.remote)) {
-    return {
-      ok: true,
-      source: 'upstream',
-      remote: upstream.remote,
-      remoteBranch: upstream.remoteBranch,
-      candidates: []
-    };
-  }
-
-  // 3. 在各远程仓库的跟踪引用里查找同名分支
-  let refs = '';
-  try {
-    refs = await git.raw(['for-each-ref', '--format=%(refname)', 'refs/remotes/']);
-  } catch (e) {
-    console.debug(`[resolvePushTarget] 读取 refs/remotes 失败: ${e.message}`);
-  }
-
-  const candidates = [];
-  for (const line of refs.split('\n').map((s) => s.trim()).filter(Boolean)) {
-    if (!line.startsWith('refs/remotes/')) continue;
-    const rest = line.slice('refs/remotes/'.length);
-    const slash = rest.indexOf('/');
-    if (slash <= 0) continue;
-    const remote = rest.slice(0, slash);
-    const remoteBranch = rest.slice(slash + 1);
-    // refs/remotes/<remote>/HEAD 是符号引用，不是真实分支，跳过
-    if (remoteBranch === 'HEAD') continue;
-    if (remoteBranch === branch && remoteNames.includes(remote) && !candidates.includes(remote)) {
-      candidates.push(remote);
-    }
-  }
-
-  if (candidates.length === 1) {
-    return {
-      ok: true,
-      source: 'remote-ref',
-      remote: candidates[0],
-      remoteBranch: branch,
-      candidates
-    };
-  }
-  if (candidates.length > 1) {
-    return {
-      ok: false,
-      source: 'ambiguous',
-      candidates,
-      error: `多个远程仓库都存在分支 ${branch}，请选择要推送到的远程仓库`
-    };
-  }
-  return {
-    ok: false,
-    source: 'none',
-    candidates: [],
-    error: `无法确定分支 ${branch} 所属的远程仓库`
-  };
-}
-
 // 提交日志格式：正文（%b）没有任何使用方，不再读取，减少 git 输出与 IPC 载荷
 const COMMIT_FORMAT = '%H%n%an%n%ae%n%ad%n%s%n---END---';
 
@@ -269,43 +168,144 @@ async function readUserConfig(git) {
 }
 
 /**
- * 解析当前分支对应的远程跟踪引用：优先 upstream，其次任意 remote 下的同名分支。
- * 返回 { branch, remoteRef, remote, remoteBranch }，没有远程对应时各字段为空串。
+ * 解析「指定本地分支」对应的远程跟踪引用（不要求该分支已 checkout）：
+ * 优先分支 upstream 配置，其次任意 remote 下的同名远程分支。
+ * 返回 { remoteRef, remote, remoteBranch, source }，没有远程对应时各字段为空串。
+ *
+ * 供 git-get-branch-push-status / git-force-push-branch 使用：
+ * 合并提交支持在「仅查看」的分支上临时切换后执行，结束后切回原分支，
+ * 因此远程状态与强制推送都必须能按指定分支解析，而不能只看当前 HEAD。
+ *
+ * ⚠️ 与文件顶部同名风格的三参 resolveBranchRemote(git, branch, override) 是【两个不同的函数】：
+ *   - resolveBranchRemote(git, branch, override)：
+ *       按「调用方传入的目标分支」解析推送目标，返回 { ok, remote, remoteBranch, source, remotes }，
+ *       供 git-force-sync-branch 等需要知道「推送目标」的 handler 使用（失败时 ok=false 并带 code）；
+ *   - resolveBranchRemoteRef(git, branch)（本函数）：
+ *       解析指定分支的远程跟踪引用，返回 { remoteRef, remote, remoteBranch, source }，无 ok 字段。
  */
-async function resolveBranchRemote(git) {
-  const branch = await readCurrentBranch(git);
-  if (!branch) return { branch: '', remoteRef: '', remote: '', remoteBranch: '' };
+async function resolveBranchRemoteRef(git, branch) {
+  if (!branch) return { remoteRef: '', remote: '', remoteBranch: '', source: '' };
 
-  let remoteRef = '';
+  let upstream = null;
   try {
-    remoteRef = (await git.raw(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])).trim();
-  } catch {
-    remoteRef = '';
+    upstream = await getBranchUpstream(git, branch);
+  } catch (e) {
+    console.debug(`[resolveBranchRemoteRef] 读取分支 ${branch} 的 upstream 失败: ${e.message}`);
   }
-  if (!remoteRef) {
-    try {
-      const out = (await git.raw(['for-each-ref', '--format=%(refname:short)', `refs/remotes/*/${branch}`])).trim();
-      remoteRef = out.split('\n').map((line) => line.trim()).filter(Boolean)[0] || '';
-    } catch {
-      remoteRef = '';
-    }
+  if (upstream) {
+    return {
+      remoteRef: `${upstream.remote}/${upstream.remoteBranch}`,
+      remote: upstream.remote,
+      remoteBranch: upstream.remoteBranch,
+      source: 'upstream',
+    };
   }
-  if (!remoteRef) return { branch, remoteRef: '', remote: '', remoteBranch: '' };
 
-  const slash = remoteRef.indexOf('/');
-  if (slash <= 0) return { branch, remoteRef, remote: 'origin', remoteBranch: remoteRef };
-  return {
-    branch,
-    remoteRef,
-    remote: remoteRef.slice(0, slash),
-    remoteBranch: remoteRef.slice(slash + 1),
-  };
+  try {
+    const out = (await git.raw(['for-each-ref', '--format=%(refname:short)', `refs/remotes/*/${branch}`])).trim();
+    const remoteRef = out.split('\n').map((line) => line.trim()).filter(Boolean)[0] || '';
+    if (remoteRef) {
+      const slash = remoteRef.indexOf('/');
+      if (slash > 0) {
+        return {
+          remoteRef,
+          remote: remoteRef.slice(0, slash),
+          remoteBranch: remoteRef.slice(slash + 1),
+          source: 'tracking',
+        };
+      }
+    }
+  } catch (e) {
+    console.debug(`[resolveBranchRemoteRef] 查找分支 ${branch} 的远程跟踪引用失败: ${e.message}`);
+  }
+
+  return { remoteRef: '', remote: '', remoteBranch: '', source: '' };
 }
 
-module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath, getGitAt, getSettings }) {
+/**
+ * 解析「当前已 checkout 分支」对应的远程跟踪引用。
+ * 返回 { branch, remoteRef, remote, remoteBranch }，没有远程对应时各字段为空串。
+ */
+async function resolveCurrentBranchRemote(git) {
+  const branch = await readCurrentBranch(git);
+  if (!branch) return { branch: '', remoteRef: '', remote: '', remoteBranch: '' };
+  const { remoteRef, remote, remoteBranch } = await resolveBranchRemoteRef(git, branch);
+  return { branch, remoteRef, remote, remoteBranch };
+}
+
+/**
+ * 判断本地是否存在指定分支（refs/heads/<branch>）。
+ * 合并提交的历史改写只对本地分支有意义，远程分支名不能直接 reset/commit。
+ */
+async function hasLocalBranch(git, branch) {
+  if (!branch) return false;
+  try {
+    const out = (await git.raw(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`])).trim();
+    return Boolean(out);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 读取 refs/stash 当前指向的 sha；仓库还没有任何 stash 时返回空串
+ * （refs/stash 不存在时 git rev-parse --verify 以非 0 退出）。
+ * 用于 stash 创建前后的对比，以及 pop 前的一致性校验。
+ */
+async function readStashRef(git) {
+  try {
+    return (await git.raw(['rev-parse', '--verify', 'refs/stash'])).trim();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 取当前工作区的未合并（冲突）文件列表。
+ */
+async function listUnmergedFiles(git) {
+  const output = await git.raw(['diff', '--name-only', '--diff-filter=U']);
+  return output.split('\n').map((s) => s.trim()).filter(Boolean);
+}
+
+/**
+ * 只把未合并（冲突）文件标记为已解决：逐个精确 `git add -- <file>`。
+ * 不能使用 `git add -A`——那会把工作区里其他无关改动与未跟踪文件一并并入本次
+ * cherry-pick / merge 提交，污染目标分支的提交内容。
+ * 删除类冲突（deleted by us / deleted by them）同样由 `git add -- <file>` 标记解决。
+ * @returns {Promise<string[]>} 实际 add 的文件列表；为空表示没有未合并文件，调用方跳过 add
+ */
+async function stageUnmergedFiles(git) {
+  const files = await listUnmergedFiles(git);
+  for (const file of files) {
+    await git.raw(['add', '--', file]);
+  }
+  return files;
+}
+
+module.exports = function registerGitHandlers(
+  ipcMain,
+  { getGit, getProjectPath, getGitAt, getSettings, resolveWorktreeCwd }
+) {
   // cwd 为空时走主仓库实例；传入临时工作区路径时走该工作区的独立实例。
   // 只对并行遴选需要的 handler 开放 cwd，其余仍固定操作主仓库。
   const gitAt = (cwd) => (cwd && getGitAt ? getGitAt(cwd) : getGit());
+
+  /**
+   * 把 handler 收到的 cwd 解析为「已登记的工作区根目录」（用作 child_process 的 cwd）。
+   * 优先使用 electron.js 注入的 resolveWorktreeCwd：未登记的路径直接抛错、cwd 为空时返回当前项目路径，
+   * 避免裸用未校验的 cwd 执行 git 命令。
+   * 未注入时（防御性回退）退回旧的 cwd || getProjectPath() 行为并打印一次警告。
+   */
+  let warnedNoResolveWorktreeCwd = false;
+  const resolveCwd = (cwd) => {
+    if (typeof resolveWorktreeCwd === 'function') return resolveWorktreeCwd(cwd);
+    if (!warnedNoResolveWorktreeCwd) {
+      warnedNoResolveWorktreeCwd = true;
+      console.warn('[ipc-git-operations] 未注入 resolveWorktreeCwd，回退到 cwd || getProjectPath()');
+    }
+    return cwd || getProjectPath();
+  };
   ipcMain.handle('git-get-branches', async () => {
     const timestamp = formatTimestamp();
     console.debug(`[${timestamp}] [git-get-branches] 开始获取分支列表`);
@@ -322,6 +322,103 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath,
     } catch (error) {
       console.error(`[${timestamp}] [git-get-branches] 错误: ${error.message}`);
       throw error;
+    }
+  });
+
+  // 当前项目的全部远程仓库（含 origin），供「指定分支合并」选择目标仓库。
+  // 与 remote-repos:list（已过滤 origin，供仓库管理抽屉用）不同，这里包含 origin，
+  // 并按 origin 优先、其余按名称排序返回，界面直接用作候选项。
+  ipcMain.handle('git-get-remotes', async () => {
+    const timestamp = formatTimestamp();
+    if (!getGit()) throw new Error('未打开项目');
+
+    const remotes = await getGit().getRemotes(true);
+    const list = remotes
+      .map((remote) => ({
+        name: remote.name,
+        url: (remote.refs && (remote.refs.fetch || remote.refs.push)) || ''
+      }))
+      .sort((a, b) => {
+        if (a.name === 'origin') return -1;
+        if (b.name === 'origin') return 1;
+        return a.name.localeCompare(b.name);
+      });
+    console.debug(`[${timestamp}] [git-get-remotes] 共 ${list.length} 个远程仓库: ${list.map((r) => r.name).join(', ')}`);
+    return list;
+  });
+
+  /**
+   * 读取指定远程仓库的分支列表（「指定分支合并」的目标分支只来自这里）。
+   *
+   * 优先用 ls-remote --heads 实时查询远程（列表最准确，能看到尚未 fetch 的新分支），
+   * 查询失败（网络 / 凭证 / 仓库不存在）时回退到本地远程跟踪引用 refs/remotes/<remote>/*，
+   * 并在返回里标注 source=local + warning，由界面提示列表可能不是最新。
+   */
+  ipcMain.handle('git-get-remote-branches', async (event, remoteName) => {
+    const timestamp = formatTimestamp();
+    if (!getGit()) throw new Error('未打开项目');
+
+    const git = getGit();
+    const remote = typeof remoteName === 'string' ? remoteName.trim() : '';
+    if (!remote) {
+      return { success: false, source: '', branches: [], error: '未指定目标仓库' };
+    }
+
+    const remoteNames = (await git.getRemotes()).map((r) => r.name);
+    if (!remoteNames.includes(remote)) {
+      return { success: false, source: '', branches: [], error: `远程仓库 ${remote} 不存在于当前项目` };
+    }
+
+    const normalize = (rawBranches) => [...new Set(
+      rawBranches.map((branch) => branch.trim()).filter(Boolean)
+    )].sort((a, b) => a.localeCompare(b));
+
+    // 1) 实时查询远程分支（ls-remote 只读 ref 广告，不下载对象、不改引用）
+    let remoteError = '';
+    try {
+      const output = await git.raw(['ls-remote', '--heads', remote]);
+      const branches = normalize(
+        output
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .map((line) => (line.split(/\s+/)[1] || '').replace(/^refs\/heads\//, ''))
+      );
+      console.debug(`[${timestamp}] [git-get-remote-branches] ${remote} 实时分支数: ${branches.length}`);
+      return { success: true, source: 'remote', branches };
+    } catch (error) {
+      remoteError = error.message;
+      console.warn(`[${timestamp}] [git-get-remote-branches] 实时查询 ${remote} 失败，回退本地远程跟踪引用: ${remoteError}`);
+    }
+
+    // 2) 回退：本地远程跟踪引用（可能因未 fetch 而滞后）
+    try {
+      const prefix = `refs/remotes/${remote}/`;
+      const output = await git.raw(['for-each-ref', '--format=%(refname)', prefix]);
+      const branches = normalize(
+        output
+          .split('\n')
+          .map((line) => line.trim())
+          .filter((ref) => ref.startsWith(prefix))
+          .map((ref) => ref.slice(prefix.length))
+          // refs/remotes/<remote>/HEAD 是符号引用，不是真实分支
+          .filter((branch) => branch && branch !== 'HEAD')
+      );
+      console.debug(`[${timestamp}] [git-get-remote-branches] ${remote} 回退本地分支数: ${branches.length}`);
+      return {
+        success: true,
+        source: 'local',
+        branches,
+        warning: `实时查询远程仓库 ${remote} 失败（${remoteError}），已回退到本地缓存的远程分支列表，可能不是最新`
+      };
+    } catch (error) {
+      console.error(`[${timestamp}] [git-get-remote-branches] 回退本地远程分支也失败: ${error.message}`);
+      return {
+        success: false,
+        source: '',
+        branches: [],
+        error: remoteError || error.message || '读取远程仓库分支失败'
+      };
     }
   });
 
@@ -487,20 +584,188 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath,
     }
   });
 
-  ipcMain.handle('git-fetch', async () => {
+  // 可选 remote：刷新当前查看分支时传入该分支所属远程仓库，
+  // 省略时保持原行为（git fetch，按仓库默认远程配置）。
+  // 可选 branch：传入后统计本次 fetch 给该分支带来多少条新提交、更新了多少远程引用，
+  // 供界面在刷新成功后提示「拉取了多少数据」。
+  ipcMain.handle('git-fetch', async (event, remote, branch) => {
     if (!getGit()) throw new Error('未打开项目');
-    await getGit().fetch();
-    return { success: true };
+    const git = getGit();
+    const remoteName = typeof remote === 'string' ? remote.trim() : '';
+    const targetBranch = typeof branch === 'string' ? branch.trim() : '';
+
+    // fetch 前记录目标分支的远程跟踪引用（没有则说明是首次同步）
+    let trackingRef = '';
+    let trackingBefore = '';
+    if (targetBranch) {
+      const remoteInfo = await resolveBranchRemoteRef(git, targetBranch);
+      if (remoteInfo.remote && remoteInfo.remoteBranch) {
+        trackingRef = `refs/remotes/${remoteInfo.remote}/${remoteInfo.remoteBranch}`;
+        try {
+          trackingBefore = (await git.raw(['rev-parse', '--verify', '--quiet', trackingRef])).trim();
+        } catch {
+          trackingBefore = '';
+        }
+      }
+    }
+
+    const fetchResult = await git.fetch(remoteName || undefined);
+
+    // fetch 后读取跟踪引用的新值，计算目标分支新增提交数
+    let trackingAfter = '';
+    if (trackingRef) {
+      try {
+        trackingAfter = (await git.raw(['rev-parse', '--verify', '--quiet', trackingRef])).trim();
+      } catch {
+        trackingAfter = '';
+      }
+    }
+
+    let newCommits = 0;
+    let initialSync = false;
+    if (!trackingBefore && trackingAfter) {
+      // 首次同步：没有旧引用可比较，只标记类型，不报整个历史长度
+      initialSync = true;
+    } else if (trackingBefore && trackingAfter && trackingBefore !== trackingAfter) {
+      try {
+        newCommits = Number(
+          (await git.raw(['rev-list', '--count', `${trackingBefore}..${trackingAfter}`])).trim()
+        ) || 0;
+      } catch {
+        newCommits = 0;
+      }
+    }
+
+    // simple-git 会把 git fetch 输出解析为 updated 数组（每个被更新的远程引用一项）
+    const updated = Array.isArray(fetchResult?.updated) ? fetchResult.updated : [];
+    return {
+      success: true,
+      remote: remoteName,
+      branch: targetBranch,
+      updatedRefs: updated.length,
+      newCommits,
+      initialSync,
+    };
+  });
+
+  /**
+   * 轻量探测指定分支的远程是否已更新（不执行 fetch、不下载对象、不改任何引用）。
+   *
+   * params.branch：要探测的分支，省略时用仓库当前分支。
+   * 流程：
+   *   1. 解析分支的远程跟踪引用（upstream → 同名远程分支）；
+   *   2. `git ls-remote --heads <remote> <remoteBranch>` 只读取远程 ref 广告；
+   *   3. 与本地 refs/remotes/<remote>/<remoteBranch> 比较 sha。
+   *
+   * 返回 { success, checked, hasUpdate, remote, remoteBranch, remoteRef,
+   *        remoteExists, remoteSha, trackingSha, reason, error }
+   * - checked=false 表示「无法判断」（无分支 / 无远程 / ls-remote 失败），
+   *   调用方应放行刷新按钮，回退到直接 fetch 的行为；
+   * - 远程分支被删除（remoteSha 为空）且本地还有旧跟踪引用时，同样算 hasUpdate=true，
+   *   让用户有机会刷新掉过期的视图。
+   */
+  ipcMain.handle('git-check-remote-update', async (event, params = {}) => {
+    const timestamp = formatTimestamp();
+    if (!getGit()) throw new Error('未打开项目');
+    const git = getGit();
+    const requestedBranch = typeof params?.branch === 'string' ? params.branch.trim() : '';
+    const targetBranch = requestedBranch || (await readCurrentBranch(git));
+
+    const emptyResult = {
+      success: true,
+      checked: false,
+      hasUpdate: false,
+      remote: '',
+      remoteBranch: '',
+      remoteRef: '',
+      remoteExists: false,
+      remoteSha: '',
+      trackingSha: '',
+    };
+    if (!targetBranch) {
+      return { ...emptyResult, reason: 'no-branch' };
+    }
+
+    const { remote, remoteBranch, remoteRef } = await resolveBranchRemoteRef(git, targetBranch);
+    if (!remote || !remoteBranch) {
+      return { ...emptyResult, reason: 'no-remote', branch: targetBranch };
+    }
+
+    // 本地跟踪引用是「上次同步时的远程快照」，可能不存在（从未 fetch 过该分支）
+    let trackingSha = '';
+    try {
+      trackingSha = (await git.raw([
+        'rev-parse',
+        '--verify',
+        '--quiet',
+        `refs/remotes/${remote}/${remoteBranch}`,
+      ])).trim();
+    } catch {
+      trackingSha = '';
+    }
+
+    // 只查询目标分支，只做 ref 广告，不下载对象
+    let remoteSha = '';
+    try {
+      const output = await git.raw(['ls-remote', '--heads', remote, remoteBranch]);
+      const line = output.split('\n').map((s) => s.trim()).filter(Boolean)[0] || '';
+      remoteSha = line.split(/\s+/)[0] || '';
+    } catch (error) {
+      console.debug(`[${timestamp}] [git-check-remote-update] ls-remote 失败: ${error.message}`);
+      return {
+        ...emptyResult,
+        branch: targetBranch,
+        remote,
+        remoteBranch,
+        remoteRef,
+        trackingSha,
+        reason: 'ls-remote-failed',
+        error: error.message,
+      };
+    }
+
+    const remoteExists = Boolean(remoteSha);
+    // 远程分支还在：sha 与本地快照不同（含本地暂无快照）即视为有更新；
+    // 远程分支已删除：本地仍有旧快照时也提示可刷新
+    const hasUpdate = remoteExists ? remoteSha !== trackingSha : Boolean(trackingSha);
+
+    console.debug(
+      `[${timestamp}] [git-check-remote-update] 分支 ${targetBranch} -> ${remoteRef || '-'}，` +
+      `本地=${trackingSha ? trackingSha.substring(0, 8) : '(无)'}，远程=${remoteSha ? remoteSha.substring(0, 8) : '(不存在)'}，` +
+      `hasUpdate=${hasUpdate}`
+    );
+
+    return {
+      success: true,
+      checked: true,
+      hasUpdate,
+      branch: targetBranch,
+      remote,
+      remoteBranch,
+      remoteRef,
+      remoteExists,
+      remoteSha,
+      trackingSha,
+    };
   });
 
   /**
    * 合并提交（压缩）：把选中的连续若干条提交压缩成一条本地提交。
    *
    * params: { branch, shas: [最新 → 最早], title, description }
-   * - 仅允许压缩「当前已 checkout 分支」末端的一段连续提交（最新提交必须是 HEAD）；
-   * - 使用 reset --soft + commit 实现，不 rebase；成功后当前分支历史被改写；
+   * - 只允许压缩「目标分支」末端的一段连续提交（最新提交必须是该分支 HEAD）；
+   * - 目标分支就是当前分支时直接在原地压缩（行为与原先一致）；
+   * - 目标分支不是当前分支时（用户在「切换分支」里仅切换了查看视图）：
+   *     先记录操作前的当前分支 → checkout 目标分支 → 压缩 → 最后一定切回操作前分支。
+   *     切回放在 finally 语义里，压缩失败也会切回，绝不把用户仓库留在别的分支上；
+   *     因为要真实 checkout，执行前要求工作区没有未提交的改动；
+   * - 使用 reset --soft + commit 实现，不 rebase；成功后目标分支历史被改写；
    * - 只改写本地历史，不自动推送；
    * - 出现异常时回滚 HEAD（reset --soft 回原 HEAD），不破坏工作区。
+   *
+   * 返回 { success, newHead, branch, originalBranch, switched, switchedBack, warning }
+   * - switched：是否发生了临时切换（目标分支 !== 操作前分支）；
+   * - switchedBack：当前是否已回到操作前分支；false 时调用方必须提示用户手动切回。
    */
   ipcMain.handle('git-squash-commits', async (event, params) => {
     const timestamp = formatTimestamp();
@@ -516,26 +781,90 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath,
     if (!title || !String(title).trim()) {
       return { success: false, error: '提交信息不能为空' };
     }
+    const targetBranch = typeof branch === 'string' ? branch.trim() : '';
+    if (!targetBranch) {
+      return { success: false, error: '分支名称不能为空' };
+    }
 
     const git = getGit();
-    let originalHead = '';
+    // 操作前仓库当前 checkout 的分支：跨分支压缩结束后要切回它
+    const originalBranch = await readCurrentBranch(git);
+    const needSwitch = targetBranch !== originalBranch;
+    let switched = false;          // 是否已切到目标分支
+    let switchedBack = !needSwitch; // 当前是否已回到操作前分支
+    let switchBackError = '';
 
-    try {
-      // 1. 必须在目标分支上操作（历史改写只对已 checkout 的分支生效）
+    // 切回操作前的分支：只在确实切过去之后执行，且所有路径统一调用一次
+    const switchBack = async () => {
+      if (!switched) {
+        switchedBack = true;
+        return;
+      }
+      try {
+        await git.raw(['checkout', originalBranch]);
+        switched = false;
+        switchedBack = true;
+        console.debug(`[${timestamp}] [git-squash-commits] 已切回原分支: ${originalBranch}`);
+      } catch (error) {
+        switchedBack = false;
+        switchBackError = error.message;
+        console.error(`[${timestamp}] [git-squash-commits] 切回原分支 ${originalBranch} 失败: ${error.message}`);
+      }
+    };
+
+    // 在目标分支上完成校验与压缩。校验失败直接返回结果，异常交给外层汇总
+    const performSquash = async () => {
+      if (needSwitch) {
+        if (!originalBranch) {
+          return {
+            success: false,
+            error: '当前处于分离 HEAD 状态，无法在其它分支合并后自动切回，请先检出一个分支',
+          };
+        }
+        // 历史改写只对本地分支有意义；远程分支名不能直接 reset/commit
+        if (!(await hasLocalBranch(git, targetBranch))) {
+          return {
+            success: false,
+            error: `${targetBranch} 不是本地分支，无法合并提交`,
+          };
+        }
+        // 切换分支会把工作区一起带过去：要求已跟踪文件没有改动，
+        // 避免改动被带到目标分支、或切回时因冲突而失败。
+        // 未跟踪文件允许存在：若与目标分支同名文件冲突，checkout 会直接失败且不改变当前分支。
+        const dirty = (await git.raw(['status', '--porcelain', '--untracked-files=no'])).trim();
+        if (dirty) {
+          return {
+            success: false,
+            error: '工作区存在未提交的改动，合并提交需要临时切换到目标分支，请先提交或暂存改动后再操作',
+          };
+        }
+        try {
+          await git.raw(['checkout', targetBranch]);
+        } catch (error) {
+          return {
+            success: false,
+            error: `切换到分支 ${targetBranch} 失败: ${error.message}`,
+          };
+        }
+        switched = true;
+        console.debug(`[${timestamp}] [git-squash-commits] 已临时切换到 ${targetBranch}，完成后将切回 ${originalBranch}`);
+      }
+
+      // 1. 必须已在目标分支上（历史改写只对已 checkout 的分支生效）
       const currentBranch = await readCurrentBranch(git);
-      if (!branch || branch !== currentBranch) {
+      if (currentBranch !== targetBranch) {
         return {
           success: false,
-          error: `当前分支不是 ${branch || '(未知)'}，请先切换到该分支再合并提交`,
+          error: `当前分支不是 ${targetBranch}，请先切换到该分支再合并提交`,
         };
       }
 
-      // 2. 最新选中的提交必须是 HEAD（只支持压缩分支末端的一段连续提交）
-      originalHead = (await git.raw(['rev-parse', 'HEAD'])).trim();
+      // 2. 最新选中的提交必须是目标分支 HEAD（只支持压缩分支末端的一段连续提交）
+      const originalHead = (await git.raw(['rev-parse', 'HEAD'])).trim();
       if (originalHead !== shas[0]) {
         return {
           success: false,
-          error: '合并提交需要包含当前分支最新的提交（列表最上方），请重新选择',
+          error: '合并提交需要包含该分支最新的提交（列表最上方），请重新选择',
         };
       }
 
@@ -568,42 +897,81 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath,
       if (description && String(description).trim()) {
         commitArgs.push('-m', String(description).trim());
       }
-      await git.raw(commitArgs);
-
-      const newHead = (await git.raw(['rev-parse', 'HEAD'])).trim();
-      console.debug(`[${timestamp}] [git-squash-commits] 成功: ${shas.length} 条 -> ${newHead.substring(0, 8)}`);
-      return { success: true, newHead };
-    } catch (error) {
-      console.error(`[${timestamp}] [git-squash-commits] 失败: ${error.message}`);
-      // 回滚 HEAD：reset --soft 已把 HEAD 移到基点，这里恢复回原 HEAD，
-      // 索引与工作区内容保持不变，用户不会有任何改动丢失
-      if (originalHead) {
+      try {
+        await git.raw(commitArgs);
+      } catch (commitError) {
+        // reset --soft 已把 HEAD 移到基点：恢复回操作前的 HEAD，
+        // 索引与工作区内容保持不变，用户不会有任何改动丢失
         try {
           await git.raw(['reset', '--soft', originalHead]);
           console.debug(`[${timestamp}] [git-squash-commits] 已回滚到 ${originalHead.substring(0, 8)}`);
         } catch (rollbackError) {
           console.error(`[${timestamp}] [git-squash-commits] 回滚失败: ${rollbackError.message}`);
         }
+        throw commitError;
       }
-      return { success: false, error: error.message };
+
+      const newHead = (await git.raw(['rev-parse', 'HEAD'])).trim();
+      console.debug(`[${timestamp}] [git-squash-commits] 成功: ${shas.length} 条 -> ${newHead.substring(0, 8)}`);
+      return { success: true, newHead };
+    };
+
+    let result;
+    try {
+      result = await performSquash();
+    } catch (error) {
+      console.error(`[${timestamp}] [git-squash-commits] 失败: ${error.message}`);
+      result = { success: false, error: error.message };
     }
+
+    // 无论压缩成功还是失败，都切回操作前的分支
+    await switchBack();
+
+    const baseResult = {
+      ...result,
+      branch: targetBranch,
+      originalBranch,
+      switched: needSwitch,
+      switchedBack,
+    };
+
+    if (needSwitch && !switchedBack) {
+      const detail = `自动切回原分支 ${originalBranch} 失败：${switchBackError || '未知错误'}，请手动切换回该分支`;
+      return {
+        ...baseResult,
+        warning: `合并提交${result.success ? '已完成' : '未完成'}，但${detail}`,
+        error: result.success ? '' : `${result.error || '合并提交失败'}；${detail}`,
+      };
+    }
+
+    return baseResult;
   });
 
   /**
-   * 查询当前分支是否已提交到远程仓库（合并提交的前置检测）。
+   * 查询指定分支（默认当前分支）是否已提交到远程仓库（合并提交的前置检测）。
+   * params.branch 可选：用户切换查看视图后合并提交时传入正在查看的分支，
+   *   按该分支解析远程跟踪引用，而不是只认当前 HEAD 所在分支；
    * params.shas 可选：传入后按「最早的一条选中提交」判断是否已经在远程，
-   * 因为压缩改写的是这段提交，只要它们已在远程就需要强制推送。
+   *   因为压缩改写的是这段提交，只要它们已在远程就需要强制推送。
+   * 不要求目标分支已 checkout，只读本地引用，不发起网络请求。
    */
   ipcMain.handle('git-get-branch-push-status', async (event, params = {}) => {
     if (!getGit()) throw new Error('未打开项目');
     const git = getGit();
-    const { branch, remoteRef, remote, remoteBranch } = await resolveBranchRemote(git);
-    if (!branch) {
+    const requestedBranch = typeof params?.branch === 'string' ? params.branch.trim() : '';
+    // 未指定分支时沿用旧行为：检测当前已 checkout 的分支
+    const targetBranch = requestedBranch || (await readCurrentBranch(git));
+    if (!targetBranch) {
       return { success: true, branch: '', remoteRef: '', remote: '', remoteBranch: '', pushed: false, ahead: 0, behind: 0 };
     }
+    const { remoteRef, remote, remoteBranch } = await resolveBranchRemoteRef(git, targetBranch);
 
     const shas = Array.isArray(params?.shas) ? params.shas.filter(Boolean) : [];
-    const target = shas.length > 0 ? shas[shas.length - 1] : 'HEAD';
+    // 未传 shas 时检查分支本身（指定分支）或 HEAD（当前分支），
+    // 不能对未 checkout 的分支使用 HEAD
+    const target = shas.length > 0
+      ? shas[shas.length - 1]
+      : (requestedBranch ? targetBranch : 'HEAD');
 
     let pushed = false;
     let ahead = 0;
@@ -619,7 +987,8 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath,
         pushed = false;
       }
       try {
-        const counts = (await git.raw(['rev-list', '--left-right', '--count', `HEAD...${remoteRef}`]))
+        // 用目标分支引用比较：指定分支不一定是当前分支，不能用 HEAD
+        const counts = (await git.raw(['rev-list', '--left-right', '--count', `${targetBranch}...${remoteRef}`]))
           .trim()
           .split(/\s+/);
         ahead = Number(counts[0]) || 0;
@@ -629,38 +998,63 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath,
       }
     }
 
-    return { success: true, branch, remoteRef, remote, remoteBranch, pushed, ahead, behind };
+    return { success: true, branch: targetBranch, remoteRef, remote, remoteBranch, pushed, ahead, behind };
   });
 
   /**
-   * 强制推送当前分支到远程（合并提交成功后询问用户是否执行）。
-   * 只允许推送当前分支；使用 --force-with-lease，远程在此期间被别人更新时会拒绝。
+   * 强制推送指定分支到远程（合并提交成功后询问用户是否执行）。
+   *
+   * params.branch：要推送的分支，省略时推送当前分支。
+   * - 目标分支就是当前分支：沿用原行为，按当前分支的 upstream / 同名远程分支解析；
+   * - 目标分支不是当前分支（合并提交执行完已切回原分支）：按该本地分支自己的远程跟踪引用
+   *   推送 `refs/heads/<branch>`，不需要为了推送再 checkout 一次；
+   * 使用 --force-with-lease，远程在此期间被别人更新时会拒绝。
    */
   ipcMain.handle('git-force-push-branch', async (event, params = {}) => {
     const timestamp = formatTimestamp();
     if (!getGit()) throw new Error('未打开项目');
 
     const git = getGit();
-    const expectedBranch = typeof params?.branch === 'string' ? params.branch : '';
-    const { branch, remote, remoteBranch, remoteRef } = await resolveBranchRemote(git);
+    const expectedBranch = typeof params?.branch === 'string' ? params.branch.trim() : '';
+    const currentBranch = await readCurrentBranch(git);
+    const targetBranch = expectedBranch || currentBranch;
 
-    if (!branch) return { success: false, error: '当前没有可推送的分支（可能处于分离 HEAD 状态）' };
-    if (expectedBranch && expectedBranch !== branch) {
-      return { success: false, error: `当前分支不是 ${expectedBranch}，请先切换到该分支后再推送` };
+    if (!targetBranch) {
+      return { success: false, error: '当前没有可推送的分支（可能处于分离 HEAD 状态）' };
     }
+
+    let remote = '';
+    let remoteBranch = '';
+    let remoteRef = '';
+    if (targetBranch === currentBranch) {
+      ({ remote, remoteBranch, remoteRef } = await resolveCurrentBranchRemote(git));
+    } else {
+      // 目标分支不是当前分支：确认它是本地分支，再按它自己的远程跟踪引用推送
+      if (!(await hasLocalBranch(git, targetBranch))) {
+        return { success: false, error: `本地不存在分支 ${targetBranch}，无法强制推送` };
+      }
+      ({ remote, remoteBranch, remoteRef } = await resolveBranchRemoteRef(git, targetBranch));
+    }
+
     if (!remote || !remoteBranch) {
-      return { success: false, error: '未找到该分支对应的远程分支，无法强制推送' };
+      return { success: false, error: `未找到分支 ${targetBranch} 对应的远程分支，无法强制推送` };
     }
+
+    // 当前分支可以用 HEAD；其它分支按本地分支引用推送（历史已在合并提交时改写）
+    const refspec = targetBranch === currentBranch
+      ? `HEAD:${remoteBranch}`
+      : `refs/heads/${targetBranch}:refs/heads/${remoteBranch}`;
 
     try {
-      await git.raw(['push', '--force-with-lease', remote, `HEAD:${remoteBranch}`]);
-      console.debug(`[${timestamp}] [git-force-push-branch] 强制推送成功: ${remote}/${remoteBranch}`);
-      return { success: true, remote, remoteBranch, remoteRef };
+      await git.raw(['push', '--force-with-lease', remote, refspec]);
+      console.debug(`[${timestamp}] [git-force-push-branch] 强制推送成功: ${remote}/${remoteBranch}（分支 ${targetBranch}）`);
+      return { success: true, branch: targetBranch, remote, remoteBranch, remoteRef };
     } catch (error) {
       console.error(`[${timestamp}] [git-force-push-branch] 失败: ${error.message}`);
       return {
         success: false,
         error: error.message,
+        branch: targetBranch,
         remote,
         remoteBranch,
         remoteRef,
@@ -707,15 +1101,6 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath,
       console.error(`[git-pull] 拉取失败: ${msg}`);
       return { status: 'error', error: msg };
     }
-  });
-
-  // 解析自定义分支的推送目标（远程仓库 + 远程分支名），供 custom 模式使用
-  ipcMain.handle('git-resolve-push-target', async (event, branch) => {
-    if (!getGit()) throw new Error('未打开项目');
-    const resolved = await resolvePushTarget(getGit(), branch);
-    console.debug(`[git-resolve-push-target] ${branch} → source=${resolved.source}` +
-      (resolved.ok ? ` ${resolved.remote}/${resolved.remoteBranch}` : ` ${resolved.error}`));
-    return resolved;
   });
 
   // 强制使用目标分支所属远程仓库覆盖本地分支：
@@ -1075,20 +1460,23 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath,
     }
   });
 
-  // 检查当前分支相对于目标远程分支是否有新的提交
-  ipcMain.handle('git-check-has-new-commits', async (event, targetBranch, cwd) => {
+  // 检查当前分支相对于目标远程分支是否有新的提交。
+  // remote 未指定时回退 origin：指定分支合并可能推送到 origin 之外的仓库，
+  // 必须用同一个远程引用做比较，否则会把「该仓库已包含提交」误判成有新提交（或反之）。
+  ipcMain.handle('git-check-has-new-commits', async (event, targetBranch, cwd, remote = 'origin') => {
     const timestamp = formatTimestamp();
-    console.debug(`[${timestamp}] [git-check-has-new-commits] 检查是否有新提交: ${targetBranch}${cwd ? ` (cwd=${cwd})` : ''}`);
+    const targetRemote = remote || 'origin';
+    console.debug(`[${timestamp}] [git-check-has-new-commits] 检查是否有新提交: ${targetRemote}/${targetBranch}${cwd ? ` (cwd=${cwd})` : ''}`);
 
     if (!getGit()) throw new Error('未打开项目');
 
     try {
-      const result = await gitAt(cwd).raw(['rev-list', '--count', `origin/${targetBranch}..HEAD`]);
+      const result = await gitAt(cwd).raw(['rev-list', '--count', `${targetRemote}/${targetBranch}..HEAD`]);
       const count = parseInt(result.trim(), 10) || 0;
       console.debug(`[${timestamp}] [git-check-has-new-commits] 新提交数量: ${count}`);
       return { hasNewCommits: count > 0, count };
     } catch (error) {
-      // 如果 origin/xxx 不存在（首次推送），说明一定有新提交
+      // 如果 <remote>/xxx 不存在（首次推送），说明一定有新提交
       console.debug(`[${timestamp}] [git-check-has-new-commits] 检查失败(可能是首次推送), 认为有新提交: ${error.message}`);
       return { hasNewCommits: true, count: 1 };
     }
@@ -1113,24 +1501,73 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath,
     }
   });
 
+  /**
+   * 创建 stash（包含未跟踪文件），并通过 refs/stash 的前后 sha 变化确认是否真的创建成功。
+   *
+   * 背景：`git stash save` 在「只有未跟踪文件」时退出码为 0 却不会创建 stash，
+   * 渲染进程据 `git status --porcelain` 误判已暂存，收尾无条件 pop 会把用户既有的 stash 弹出来。
+   * 因此改用 `git stash push -u -m <message>`（-u 把未跟踪文件也纳入），并通过 sha 变化判断结果。
+   *
+   * 返回：{ success: true, stashed: true, stashRef: <新 sha> } 表示确实新建了 stash；
+   *       { success: true, stashed: false, stashRef: null } 表示没有产生新 stash。
+   * git 执行失败仍按原契约 throw，由渲染层 catch。
+   */
   ipcMain.handle('git-stash-create', async (event, message) => {
     if (!getGit()) throw new Error('未打开项目');
-    await getGit().stash(['save', message]);
-    return { success: true };
+    const git = getGit();
+
+    const beforeRef = await readStashRef(git);
+
+    const args = ['stash', 'push', '-u'];
+    if (typeof message === 'string' && message.trim()) {
+      args.push('-m', message);
+    }
+    await git.raw(args);
+
+    const afterRef = await readStashRef(git);
+    const stashed = Boolean(afterRef) && afterRef !== beforeRef;
+    console.debug(
+      `[git-stash-create] ${stashed ? '已创建 stash' : '未创建 stash'}: ${beforeRef ? beforeRef.substring(0, 8) : '(空)'} → ${afterRef ? afterRef.substring(0, 8) : '(空)'}`
+    );
+    return stashed
+      ? { success: true, stashed: true, stashRef: afterRef }
+      : { success: true, stashed: false, stashRef: null };
   });
 
-  ipcMain.handle('git-stash-pop', async () => {
+  /**
+   * 恢复 stash。支持可选的 expectedRef（git-stash-create 返回的 stashRef）：
+   * 传了 expectedRef 时先校验 refs/stash 仍是同一个 stash，不一致说明期间已被其他操作改变
+   * （如用户手动 stash / 渲染层误判），此时不执行 pop，避免误恢复/丢弃用户既有 stash。
+   */
+  ipcMain.handle('git-stash-pop', async (event, expectedRef) => {
     if (!getGit()) throw new Error('未打开项目');
-    await getGit().stash(['pop']);
+    const git = getGit();
+
+    if (expectedRef) {
+      const currentRef = await readStashRef(git);
+      if (currentRef !== expectedRef) {
+        console.debug(`[git-stash-pop] refs/stash 已变化(${currentRef ? currentRef.substring(0, 8) : '(空)'} != ${expectedRef.substring(0, 8)})，取消 pop`);
+        return { success: false, error: '暂存内容已被其他操作改变，为避免误恢复已取消' };
+      }
+    }
+
+    await git.stash(['pop']);
     return { success: true };
   });
 
-  ipcMain.handle('git-get-remote-url', async (event, remoteName = 'origin') => {
+  // 读取指定远程仓库的地址；未指定时读 origin。
+  // 显式指定了仓库名却找不到时返回空串（调用方据此报错），
+  // 不能静默回退 origin——否则会为目标仓库创建到错误仓库的合并请求。
+  ipcMain.handle('git-get-remote-url', async (event, remoteName) => {
     if (!getGit()) throw new Error('未打开项目');
     const remotes = await getGit().getRemotes(true);
-    const target = remotes.find(r => r.name === (remoteName || 'origin'))
-      || remotes.find(r => r.name === 'origin');
-    return target ? (target.refs.fetch || target.refs.push || '') : '';
+    const wanted = remoteName || 'origin';
+    const target = remotes.find(r => r.name === wanted);
+    if (!target) {
+      console.warn(`[git-get-remote-url] 远程仓库 ${wanted} 不存在`);
+      return '';
+    }
+    return target.refs.fetch || target.refs.push || '';
   });
 
   ipcMain.handle('git-commit-exists', async (event, branch, commitHash) => {
@@ -1230,11 +1667,16 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath,
 
     if (!getGit() || !getProjectPath()) throw new Error('未打开项目');
 
-    // 临时工作区里执行时，add/continue 都必须落在该工作区
-    const workDir = cwd || getProjectPath();
+    // 临时工作区里执行时，add/continue 都必须落在该工作区。
+    // workDir 统一经 resolveWorktreeCwd 收敛（未登记的路径直接抛错），不能裸用渲染进程传入的 cwd。
+    const workDir = resolveCwd(cwd);
 
     try {
-      await gitAt(cwd).raw(['add', '-A']);
+      // 只把未合并（冲突）文件标记为已解决：add -A 会把工作区里无关改动/未跟踪文件并入本次提交
+      const stagedFiles = await stageUnmergedFiles(gitAt(cwd));
+      if (stagedFiles.length === 0) {
+        console.debug(`[${timestamp}] [git-cherry-pick-continue] 无未合并文件，跳过 git add`);
+      }
       await new Promise((resolve, reject) => {
         exec('git -c core.editor=true cherry-pick --continue', { cwd: workDir }, (err) => {
           if (err) reject(err); else resolve();
@@ -1322,7 +1764,11 @@ module.exports = function registerGitHandlers(ipcMain, { getGit, getProjectPath,
     if (!getGit() || !getProjectPath()) throw new Error('未打开项目');
 
     try {
-      await getGit().raw(['add', '-A']);
+      // 只把未合并（冲突）文件标记为已解决：add -A 会把工作区里无关改动/未跟踪文件并入本次 merge 提交
+      const stagedFiles = await stageUnmergedFiles(getGit());
+      if (stagedFiles.length === 0) {
+        console.debug(`[${timestamp}] [git-merge-continue] 无未合并文件，跳过 git add`);
+      }
       await new Promise((resolve, reject) => {
         exec('git -c core.editor=true merge --continue', { cwd: getProjectPath() }, (err) => {
           if (err) reject(err); else resolve();

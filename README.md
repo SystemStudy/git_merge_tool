@@ -42,6 +42,33 @@ npm install
 npm run electron-dev
 ```
 
+- `npm run electron-dev` 会同时启动 React dev server（`http://localhost:3000`）和 Electron。
+- 若已单独运行 `npm start`，另开一个终端执行 `npm run electron` 即可（Electron 会加载该开发服务器）。
+- Electron 启动时会先探测 `http://localhost:3000`：探测到开发服务器就加载它；探测不到会自动回退加载
+  `build/index.html`（启动日志会给出提示），不会再出现白屏。
+
+### 运行构建产物
+
+```bash
+# 先构建 React 产物（输出到 build/ 目录）
+npm run build
+
+# 再启动 Electron（加载 build/index.html）
+npm run electron
+```
+
+开发服务器未启动时，`npm run electron` 会自动回退加载构建产物；若开发服务器与构建产物都不可用，
+应用会弹出「无法启动界面」错误框并显示说明页，而不是白屏无反馈。
+
+### Windows 控制台中文乱码
+
+- 日志文件本身是 UTF-8 编码，路径为 `%APPDATA%\LandrayGitTool\logs`（按天分片，如 `2025-01-01.log`），
+  用文本编辑器打开时中文显示正常。
+- PowerShell 默认代码页为 936（GBK），用它解码 UTF-8 的控制台输出就会产生乱码——这是控制台解码问题，
+  与代码本身无关。
+- 解决方式：在 PowerShell 中先执行 `chcp 65001` 切换到 UTF-8 代码页，再启动应用；或使用 Windows Terminal
+  并把终端编码设置为 UTF-8。
+
 ### 生产构建
 
 ```bash
@@ -72,8 +99,22 @@ npm run update-server
 - 应用启动后约 8 秒静默检查更新；发现新版本会弹窗提示，网络不可达时静默忽略（下次启动再检查）
 - 设置抽屉 → "检查更新"按钮可手动检查（网络不可达时会提示）
 - 只发布正式版：固定走 latest 通道（`latest.yml`），不提供测试版通道
-- 生产更新源：`https://mkenv.ywork.me/mkenv/gitMergeVersion/`（构建产物需手动上传）
+- 生产更新源：`https://mkenv.ywork.me/mkenv/gitMergeVersion/`（构建产物需手动上传；该源**必须仅内网可达，禁止公网部署**）
 - 开发环境使用本地更新源：先 `npm run electron-build-win` 构建，再 `npm run update-server`（localhost:8899）
+
+## 安全说明
+
+本工具为**公司内部使用**的 Git 合并辅助工具，**仅限内网使用，不对外网分发、不对外网提供服务**。
+
+- 安装包（`dist/` 产物）仅在内部内网流转，**不得上传公共渠道**（GitHub Releases、公开网盘、应用商店等），
+  也不得提供给公司外部人员；
+- 自动更新源（`https://mkenv.ywork.me/mkenv/gitMergeVersion/`）**必须仅内网可达，禁止公网部署**。
+
+两项已评审但决定**暂不修复**的风险（自动更新代码签名校验关闭、electron-builder 打包白名单缺陷）
+及其风险接受条件、使用约束，以及“未来需外网分发前的强制修复清单”，统一记录在
+[CLAUDE.md 的「安全边界与已知豁免」章节](CLAUDE.md#安全边界与已知豁免)中，请务必阅读。
+
+> 若未来需要对外分发，必须先完成：恢复更新包签名校验、修正打包白名单、保持关闭 sourcemap、复核依赖漏洞。
 
 ## 使用说明
 

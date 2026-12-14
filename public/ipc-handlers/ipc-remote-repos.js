@@ -1,4 +1,4 @@
-const simpleGit = require('simple-git');
+const { simpleGit } = require('simple-git');
 const { formatTimestamp } = require('./utils');
 
 module.exports = function registerRemoteRepoHandlers(ipcMain, { getGit }) {

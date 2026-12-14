@@ -43,10 +43,28 @@ function resolveTagPattern(targetBranch) {
   return TAG_PATTERN_FALLBACK;
 }
 
-module.exports = function registerGitVersionHandlers(ipcMain, { getGit, getProjectPath, getGitAt }) {
+module.exports = function registerGitVersionHandlers(
+  ipcMain,
+  { getGit, getProjectPath, getGitAt, resolveWorktreeCwd }
+) {
   // cwd 为空时走主仓库；临时工作区（并行遴选）传入该工作区的独立实例与根目录
   const gitAt = (cwd) => (cwd && getGitAt ? getGitAt(cwd) : getGit());
-  const dirAt = (cwd) => cwd || getProjectPath();
+
+  /**
+   * 把 handler 收到的 cwd 解析为「已登记的工作区根目录」，用作写文件的根目录与 exec 的 cwd。
+   * 优先使用 electron.js 注入的 resolveWorktreeCwd：未登记的路径直接抛错、cwd 为空时返回当前项目路径，
+   * 避免裸用未校验的 cwd 写文件/执行 git 命令。
+   * 未注入时（防御性回退）退回旧的 cwd || getProjectPath() 行为并打印一次警告。
+   */
+  let warnedNoResolveWorktreeCwd = false;
+  const dirAt = (cwd) => {
+    if (typeof resolveWorktreeCwd === 'function') return resolveWorktreeCwd(cwd);
+    if (!warnedNoResolveWorktreeCwd) {
+      warnedNoResolveWorktreeCwd = true;
+      console.warn('[ipc-git-version] 未注入 resolveWorktreeCwd，回退到 cwd || getProjectPath()');
+    }
+    return cwd || getProjectPath();
+  };
   ipcMain.handle('git-detect-version', async (event, targetBranch, commitMessage, remote = 'origin') => {
     const timestamp = formatTimestamp();
     const tagPattern = resolveTagPattern(targetBranch);
@@ -324,8 +342,19 @@ module.exports = function registerGitVersionHandlers(ipcMain, { getGit, getProje
     });
 
     try {
-      // 1. 暂存所有改动
-      await git.raw(['add', '-A']);
+      // 1. 只暂存工作区中「已修改的跟踪文件」：逐个精确 git add，不用 add -A，
+      //    避免把与本次版本替换无关的其他改动/未跟踪文件卷进 fixup 提交
+      //    （版本替换、冲突解决写入的文件在上游流程中已各自 add 过）。
+      const modifiedFiles = (await git.raw(['diff', '--name-only']))
+        .split('\n')
+        .map((file) => file.trim())
+        .filter(Boolean);
+      if (modifiedFiles.length === 0) {
+        console.debug(`[${timestamp}] [git-squash-into-parent] 没有需要暂存的改动，跳过 git add`);
+      }
+      for (const file of modifiedFiles) {
+        await git.raw(['add', '--', file]);
+      }
       // 2. 创建 fixup commit（基于 HEAD，core.editor=true 避免编辑器交互）
       await runExec('git -c core.editor=true commit --fixup=HEAD');
       // 3. autosquash rebase：sequence.editor=true 自动确认 todo 列表，把 fixup 合并进对应遴选 commit

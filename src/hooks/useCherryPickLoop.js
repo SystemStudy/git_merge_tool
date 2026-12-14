@@ -41,6 +41,8 @@ import { createScopedGitApi } from '../utils/scopedGit';
  *        与 conflictStrategy='agent' 组合时表示「AI 批量处理」：AI 成功则继续，
  *        AI 失败则中止该分支并在 deferredConflict.aiFailed 中标出，不弹手动窗口打断整批处理
  * @param {string} [params.cwd] - 在临时工作区（worktree）中执行时的目录；为空表示主仓库
+ * @param {string} [params.remote] - 目标分支所属远程仓库（默认 origin），
+ *        用于「是否有新提交」的比较基准 `<remote>/<targetBranch>`
  * @param {string[]} [params.skipHashes] - 需要跳过的提交（冲突分支二次处理时传入第一轮已处理的提交，
  *        避免重复应用已存在的补丁——重跑旧提交可能因上下文已变而误报冲突）
  * @param {boolean} [params.headless] - 并行模式：不弹任何交互窗口（弹窗会互相阻塞并打断整批），
@@ -82,6 +84,7 @@ export async function runCherryPickLoop(params) {
     onAiResult = null,
     headless = false,
     cwd = null,
+    remote = 'origin',
   } = params;
 
   // 并行遴选时所有 git 操作都落在该分支的临时工作区；串行模式返回全局 API
@@ -144,11 +147,15 @@ export async function runCherryPickLoop(params) {
 
   /**
    * Agent 策略：直接调本机 AI 工具解决当前冲突。
-   * 返回 true 表示已处理完成（调用方负责 continue），false 表示需要降级到手动处理。
+   * 返回 { ok, blocked?, error? }：
+   * - ok=true：AI 处理完成且无冲突残留，调用方负责 continue；
+   * - ok=false 且 blocked=true：AI 声称完成，但结果里仍有未解决的冲突文件（remaining/stageErrors），
+   *   绝不能继续 cherry-pick/提交，调用方必须按「需人工处理」中止该分支；
+   * - ok=false 且无 blocked：AI 未解决，调用方降级到手动处理（或批量模式下重试）。
    * 每次处理结束都会通过 onAiResult 回报结果，供调用方按分支聚合展示与撤回。
    */
   const tryAgentResolveConflict = async (sha) => {
-    if (!aiTool || !aiUi?.setAiResolve) return false;
+    if (!aiTool || !aiUi?.setAiResolve) return { ok: false };
 
     // 批量模式（多个冲突分支连续 AI 处理）：弹窗只打开一次并保持，内容按分支切换，
     // 由调用方在整批处理结束后统一关闭，避免每个分支开关一次弹窗
@@ -195,15 +202,30 @@ export async function runCherryPickLoop(params) {
         taskId: targetBranch,
       });
 
+      // 主进程 ai-resolve-conflicts 在 AI 返回 success 后仍会做内容校验：
+      // remaining 非空 = 仍有文件含冲突标记 / 仍处于未合并状态；stageErrors 里也会记录未暂存原因。
+      // 此时绝不能继续 cherry-pick —— git-cherry-pick-continue 会把已 add 的残留标记文件直接提交推送。
+      const remainingFiles = Array.isArray(result?.remaining) ? result.remaining : [];
+      const stageErrors = Array.isArray(result?.stageErrors) ? result.stageErrors : [];
+      const unstagedStageErrors = stageErrors.filter((stageError) => /未暂存|仍检测到冲突标记/.test(String(stageError)));
+      const blockedByPendingConflicts = remainingFiles.length > 0 || unstagedStageErrors.length > 0;
+      const blockedDetail = remainingFiles.length > 0
+        ? `仍有 ${remainingFiles.length} 个文件未解决：${remainingFiles.slice(0, 5).join('、')}${remainingFiles.length > 5 ? ' 等' : ''}`
+        : `有 ${unstagedStageErrors.length} 个文件未能暂存：${unstagedStageErrors.slice(0, 3).join('；')}`;
+      const blockedError = blockedByPendingConflicts
+        ? `AI 处理后冲突未完全解决，已阻止继续提交（${blockedDetail}）`
+        : '';
+      const aiSucceeded = Boolean(result?.success) && !blockedByPendingConflicts;
+
       const donePatch = {
-        status: result?.success ? 'done' : 'failed',
+        status: aiSucceeded ? 'done' : 'failed',
         finished: true,
-        error: result?.success ? '' : (result?.error || 'AI 处理冲突失败'),
+        error: aiSucceeded ? '' : (blockedByPendingConflicts ? blockedError : (result?.error || 'AI 处理冲突失败')),
         summary: result?.summary || '',
         fileNotes: result?.fileNotes || [],
         cost: typeof result?.cost === 'number' ? result.cost : null,
         // 批量/并行处理时不做行内撤回（流程会立刻 continue），撤回统一在结果弹窗中进行
-        canRevert: Boolean(result?.success) && aiUi.allowInlineRevert !== false,
+        canRevert: aiSucceeded && aiUi.allowInlineRevert !== false,
       };
 
       if (isParallel) {
@@ -216,13 +238,23 @@ export async function runCherryPickLoop(params) {
       onAiResult?.({
         branch: targetBranch,
         sha,
-        success: Boolean(result?.success),
-        error: result?.success ? '' : (result?.error || 'AI 处理冲突失败'),
+        success: aiSucceeded,
+        error: aiSucceeded ? '' : (blockedByPendingConflicts ? blockedError : (result?.error || 'AI 处理冲突失败')),
         summary: result?.summary || '',
         fileNotes: result?.fileNotes || [],
         cost: typeof result?.cost === 'number' ? result.cost : null,
         toolLabel: aiTool.label,
       });
+
+      // AI 声称完成但仍有冲突残留：不继续 cherry-pick、不提交，交回调用方按失败/需人工处理中止
+      if (blockedByPendingConflicts) {
+        console.error(`[${opTimestamp}] [${logPrefix}] ${targetBranch} AI 处理后仍有冲突残留，已阻止继续: ${blockedError}`);
+        message.error(blockedError);
+        if (!isBatchAi && !isParallel) {
+          aiUi.setAiResolve(prev => ({ ...prev, visible: false }));
+        }
+        return { ok: false, blocked: true, error: blockedError };
+      }
 
       if (result?.success) {
         if (!isBatchAi && !isParallel) {
@@ -230,7 +262,18 @@ export async function runCherryPickLoop(params) {
           await new Promise(resolve => setTimeout(resolve, 1200));
           aiUi.setAiResolve(prev => ({ ...prev, visible: false }));
         }
-        return true;
+        return { ok: true };
+      }
+
+      // 用户取消（主进程 ai-cancel-resolve）导致 AI 返回 cancelled：
+      // 静默返回取消，不再提示「重新遴选」；取消的收尾由调用方按 aiCancelRef 统一处理
+      // （不推送、不执行第二轮 resetHard 重跑）。
+      if (result?.cancelled) {
+        console.log(`[${opTimestamp}] [${logPrefix}] ${targetBranch} AI 处理已被用户取消`);
+        if (!isBatchAi && !isParallel) {
+          aiUi.setAiResolve(prev => ({ ...prev, visible: false }));
+        }
+        return { ok: false, cancelled: true };
       }
 
       message.warning(isBatchAi
@@ -239,7 +282,7 @@ export async function runCherryPickLoop(params) {
       if (!isBatchAi && !isParallel) {
         aiUi.setAiResolve(prev => ({ ...prev, visible: false }));
       }
-      return false;
+      return { ok: false };
     } catch (error) {
       console.error(`[${logPrefix}] 调用 AI 失败:`, error);
       onAiResult?.({
@@ -263,7 +306,7 @@ export async function runCherryPickLoop(params) {
       } else {
         aiUi.setAiResolve(prev => ({ ...prev, visible: false, finished: true, error: error.message }));
       }
-      return false;
+      return { ok: false };
     } finally {
       // 并行时由调用方在整批结束后统一复位，避免一个分支结束就提前解除 loading
       if (!isParallel) aiUi.setIsResolving?.(false);
@@ -362,8 +405,8 @@ export async function runCherryPickLoop(params) {
       // 与 deferOnConflict 组合（AI 批量处理所有冲突分支）时，AI 失败会中止该分支并交由
       // 调用方在整批处理结束后统一展示，不弹手动窗口打断后续分支。
       if (conflictStrategy === 'agent' && aiTool) {
-        const resolved = await tryAgentResolveConflict(sha);
-        if (resolved) {
+        const aiOutcome = await tryAgentResolveConflict(sha);
+        if (aiOutcome.ok) {
           const continueResult = await gitApi.cherryPickContinue();
           if (continueResult.success) {
             await finalizePickedCommit(sha, continueResult);
@@ -381,6 +424,22 @@ export async function runCherryPickLoop(params) {
           }
           // AI 改完了但 continue 失败（例如仍有未 add 的冲突文件），降级到手动确认
           message.warning(`AI 处理冲突后继续 cherry-pick 失败：${continueResult.error}，转为手动处理`);
+        } else if (aiOutcome.blocked) {
+          // AI 声称成功但仍有冲突残留：绝不能 continue/提交（会把带冲突标记的内容推出去）。
+          // 中止该分支循环，作为失败结果交调用方汇总（批量模式下由调用方统一重试/展示）。
+          await gitApi.cherryPickAbort();
+          console.error(`[${opTimestamp}] [${logPrefix}] ${targetBranch} 检测到 AI 冲突残留，已中止该分支: ${aiOutcome.error}`);
+          if (deferOnConflict) {
+            return {
+              aborted: false,
+              branchHasError: false,
+              deferredConflict: { sha, conflictedFiles, processedHashes: [...processedHashes], aiFailed: true },
+            };
+          }
+          branchHasError = true;
+          headlessError = aiOutcome.error;
+          results.push(buildErrorResult(aiOutcome.error));
+          continue;
         } else if (deferOnConflict) {
           // AI 未能解决：中止该分支，等整批处理结束后统一展示与重试
           await gitApi.cherryPickAbort();
@@ -494,7 +553,7 @@ export async function runCherryPickLoop(params) {
   // ========== Cherry-pick 循环结束后：检查新提交 + 基线替换 ==========
   if (!branchHasError) {
     // 通过 git 实际检查遴选后是否有新的提交
-    const newCommitCheck = await gitApi.checkHasNewCommits(targetBranch);
+    const newCommitCheck = await gitApi.checkHasNewCommits(targetBranch, cwd, remote);
     if (newCommitCheck.hasNewCommits) {
       // 跨版本基线替换 + squash（跳过条件均不阻断主流程）
       await applyBaselineReplacementAndSquash({

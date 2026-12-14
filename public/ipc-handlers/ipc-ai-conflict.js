@@ -1092,6 +1092,78 @@ function splitSummaryByFile(summary, conflictFiles) {
   });
 }
 
+/** 内容校验时允许读取的最大文件字节数：超过则跳过标记扫描，保留原有 add 行为 */
+const CONFLICT_CONTENT_MAX_BYTES = 5 * 1024 * 1024;
+
+/** 冲突标记行首：<<<<<<< / ======= / >>>>>>>（兼容 CRLF 与行尾空格） */
+const CONFLICT_MARKER_RE = /^(?:<{7}|={7}|>{7})(?: |\r?$)/m;
+
+/**
+ * 校验冲突文件内容是否仍残留冲突标记。
+ *
+ * 背景：`git add` 之后 `git diff --diff-filter=U` 天然为空，无法再据此判断文件
+ * 是否真的合并完成，必须在 add 之前直接读文件内容确认。
+ *
+ * @param {string} repoRoot - 仓库根目录（git 输出的是相对它的路径）
+ * @param {string} file - 冲突文件相对路径（来自 git diff 输出）
+ * @returns {{exists: boolean, hasMarkers: boolean, skipped: boolean, addAllowed: boolean, reason?: string}}
+ *   exists=false 表示工作区文件不存在（删除冲突）；skipped=true 表示未做内容扫描；
+ *   addAllowed=false 表示读不到内容，出于安全不应继续 add。
+ */
+function inspectConflictMarkers(repoRoot, file) {
+  if (!repoRoot || typeof repoRoot !== 'string') {
+    return { exists: true, hasMarkers: false, skipped: true, addAllowed: false, reason: '仓库路径未知，未暂存' };
+  }
+
+  let absPath;
+  let stat;
+  try {
+    absPath = path.resolve(repoRoot, file);
+    stat = fs.statSync(absPath);
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      // 删除冲突：工作区文件已不存在，交给 git add 记录删除
+      return { exists: false, hasMarkers: false, skipped: false, addAllowed: true };
+    }
+    return {
+      exists: true,
+      hasMarkers: false,
+      skipped: true,
+      addAllowed: false,
+      reason: `内容读取失败，未暂存 (${error.message})`,
+    };
+  }
+
+  if (!stat.isFile()) {
+    // 子模块（gitlink）等非普通文件不做内容扫描
+    return { exists: true, hasMarkers: false, skipped: true, addAllowed: true, reason: '非普通文件，跳过内容校验' };
+  }
+  if (stat.size > CONFLICT_CONTENT_MAX_BYTES) {
+    return {
+      exists: true,
+      hasMarkers: false,
+      skipped: true,
+      addAllowed: true,
+      reason: `文件超过 ${CONFLICT_CONTENT_MAX_BYTES / 1024 / 1024}MB，跳过内容校验`,
+    };
+  }
+
+  let text;
+  try {
+    text = fs.readFileSync(absPath, 'utf8');
+  } catch (error) {
+    return {
+      exists: true,
+      hasMarkers: false,
+      skipped: true,
+      addAllowed: false,
+      reason: `内容读取失败，未暂存 (${error.message})`,
+    };
+  }
+
+  return { exists: true, hasMarkers: CONFLICT_MARKER_RE.test(text), skipped: false, addAllowed: true };
+}
+
 module.exports = function registerAiConflictHandlers(ipcMain, { getGit, getProjectPath, getGitAt, resolveWorktreeCwd, getWindow }) {
   // 并行遴选时 cwd 是某个临时工作区；串行/手动模式仍为主仓库
   const cwdOf = (cwd) => (resolveWorktreeCwd ? resolveWorktreeCwd(cwd) : (cwd || getProjectPath()));
@@ -1211,14 +1283,39 @@ module.exports = function registerAiConflictHandlers(ipcMain, { getGit, getProje
       return { success: false, error: result.error, cancelled: result.cancelled, summary: result.summary, taskId };
     }
 
-    // AI 只负责写文件；标记为已解决由本工具完成（用户已确认要自动 add）
+    // AI 只负责写文件；标记为已解决由本工具完成（用户已确认要自动 add）。
+    // 关键：add 之前必须先校验文件内容——`git add` 之后 `git diff --diff-filter=U`
+    // 天然为空，若只看 git 状态，带 <<<<<<< 的文件会被当成已解决提交并推送。
     let staged = 0;
     const stageErrors = [];
+    const unresolvedByContent = [];
+
+    // AI 可能已自行 add 过部分文件：先取一次最新 unmerged 集合，
+    // 避免对已解决文件重复 add（也避免对已删除文件报 pathspec 错误）
+    let unmergedBeforeAdd = new Set(conflictFiles);
+    try {
+      const output = await git.raw(['diff', '--name-only', '--diff-filter=U']);
+      unmergedBeforeAdd = new Set(String(output).split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
+    } catch (error) {
+      stageErrors.push(`读取冲突状态失败: ${error.message}`);
+    }
+
     for (const file of conflictFiles) {
-      const before = await git.raw(['diff', '--name-only', '--diff-filter=U']).catch(() => '');
-      if (!String(before).split(/\r?\n/).map((s) => s.trim()).includes(file)) {
-        staged += 1; // 已不在冲突列表中（AI 可能已处理）
+      // 先做内容校验：仍含冲突标记的文件绝不进入暂存区
+      const inspection = inspectConflictMarkers(cwd, file);
+      if (inspection.hasMarkers) {
+        unresolvedByContent.push(file);
+        stageErrors.push(`${file}: 仍检测到冲突标记，未暂存`);
         continue;
+      }
+      if (!unmergedBeforeAdd.has(file)) {
+        // AI 已自行标记为已解决，内容校验也已通过，无需重复 add
+        continue;
+      }
+      if (inspection.skipped) {
+        stageErrors.push(`${file}: ${inspection.reason}`);
+        // 读不到内容时无法确认是否还有标记，安全起见不 add
+        if (!inspection.addAllowed) continue;
       }
       try {
         await git.raw(['add', '--', file]);
@@ -1228,16 +1325,20 @@ module.exports = function registerAiConflictHandlers(ipcMain, { getGit, getProje
       }
     }
 
-    // 复核：是否仍有冲突标记残留
-    let remaining = [];
+    // 复核：必须以内容校验结果为准，不能只依赖 git 状态
+    // （add 成功后 diff --diff-filter=U 天然为空，remaining 会恒空）
+    const remainingSet = new Set(unresolvedByContent);
     try {
       const output = await git.raw(['diff', '--name-only', '--diff-filter=U']);
-      remaining = String(output).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    } catch {
-      // 忽略：后续界面会按实际状态刷新
+      for (const file of String(output).split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+        remainingSet.add(file);
+      }
+    } catch (error) {
+      stageErrors.push(`复核冲突状态失败: ${error.message}`);
     }
+    const remaining = Array.from(remainingSet);
 
-    console.debug(`[${timestamp}] [ai-resolve-conflicts] 完成，已标记 ${staged}/${conflictFiles.length}，剩余冲突 ${remaining.length} (${taskId})`);
+    console.debug(`[${timestamp}] [ai-resolve-conflicts] 完成，已暂存 ${staged}/${conflictFiles.length}，剩余冲突 ${remaining.length}（其中内容残留 ${unresolvedByContent.length}） (${taskId})`);
 
     // 按文件拆分总结，界面据此逐个文件折叠展示
     const fileNotes = splitSummaryByFile(result.summary, conflictFiles);
@@ -1253,6 +1354,7 @@ module.exports = function registerAiConflictHandlers(ipcMain, { getGit, getProje
       staged,
       total: conflictFiles.length,
       remaining,
+      unresolvedByContent,
       stageErrors,
     };
   });
