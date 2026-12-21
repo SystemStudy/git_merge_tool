@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { App as AntApp, ConfigProvider, Layout, theme as antdTheme } from 'antd';
 import { BranchesOutlined } from '@ant-design/icons';
 import MainWorkspace from './components/MainWorkspace';
+import WorkspaceErrorBoundary from './components/WorkspaceErrorBoundary';
 import CustomTitleBar from './components/CustomTitleBar';
 import AppSidebar, { BATCH_MR_VIEW_KEY } from './components/AppSidebar';
 import BatchMergeRequestsView from './components/BatchMergeRequestsView';
@@ -648,37 +649,43 @@ function App() {
                         : ''
                     }`}
                   >
-                    <MainWorkspace
-                      project={project}
-                      refreshToken={refreshTokens[project.path]}
-                      settingsRevision={settingsRevision}
-                      onOpenSettings={openSettingsView}
-                      onTaskStatus={handleProjectTaskStatus}
-                    />
+                    <WorkspaceErrorBoundary viewName={project.info?.name || '项目工作区'}>
+                      <MainWorkspace
+                        project={project}
+                        refreshToken={refreshTokens[project.path]}
+                        settingsRevision={settingsRevision}
+                        onOpenSettings={openSettingsView}
+                        onTaskStatus={handleProjectTaskStatus}
+                      />
+                    </WorkspaceErrorBoundary>
                   </div>
                 ))}
 
                 {batchMrMounted && (
                   <div className={`canvas-panel ${activeView?.kind === 'batch-mr' ? 'is-active' : ''}`}>
-                    <BatchMergeRequestsView
-                      settings={settings}
-                      status={statuses[BATCH_MR_VIEW_KEY]}
-                      onStatusChange={handleBatchTaskStatus}
-                    />
+                    <WorkspaceErrorBoundary viewName="合并请求批量">
+                      <BatchMergeRequestsView
+                        settings={settings}
+                        status={statuses[BATCH_MR_VIEW_KEY]}
+                        onStatusChange={handleBatchTaskStatus}
+                      />
+                    </WorkspaceErrorBoundary>
                   </div>
                 )}
 
                 {/* 应用设置：画布视图；关闭即卸载，未保存的调整随之丢弃 */}
                 {activeView?.kind === 'settings' && (
                   <div className="canvas-panel is-active">
-                    <SettingsView
-                      settings={settings}
-                      onSave={handleSaveSettings}
-                      onCancel={closeSettingsView}
-                      themeId={themeId}
-                      onThemeChange={setThemeId}
-                      onSettingsChange={setSettings}
-                    />
+                    <WorkspaceErrorBoundary viewName="应用设置">
+                      <SettingsView
+                        settings={settings}
+                        onSave={handleSaveSettings}
+                        onCancel={closeSettingsView}
+                        themeId={themeId}
+                        onThemeChange={setThemeId}
+                        onSettingsChange={setSettings}
+                      />
+                    </WorkspaceErrorBoundary>
                   </div>
                 )}
 

@@ -2,7 +2,7 @@ import React from 'react';
 import {
   Modal, Progress, Alert, Card, Tag, Button, Space, Table, Tabs, message, Input, Spin, Collapse
 } from 'antd';
-import { List as VirtualList } from 'react-window';
+import { List as VirtualList, useListCallbackRef } from 'react-window';
 import {
   BranchesOutlined, CopyOutlined, SearchOutlined, CheckCircleOutlined
 } from '@ant-design/icons';
@@ -1696,6 +1696,33 @@ function BranchSwitcherRow({
   );
 }
 
+// Modal 关闭时会缓存内容。将滚动和行数放在同一组件中，避免重开时用完整列表的
+// 下标操作上一次搜索留下的短列表。异步加载完成后也要等列表元素挂载再定位。
+function BranchSwitcherList({ opened, items, selectedViewBranch, currentBranch, originalBranch, onSelect }) {
+  const [list, setList] = useListCallbackRef(null);
+
+  React.useEffect(() => {
+    if (!opened || !list?.element) return;
+    const index = items.findIndex((item) => item.branch === selectedViewBranch);
+    if (index >= 0) list.scrollToRow({ index, align: 'smart' });
+  }, [opened, list, items, selectedViewBranch]);
+
+  return (
+    <VirtualList
+      listRef={setList}
+      rowCount={items.length}
+      rowHeight={BRANCH_ROW_HEIGHT}
+      rowComponent={BranchSwitcherRow}
+      rowProps={{ items, selectedViewBranch, currentBranch, originalBranch, onSelect }}
+      overscanCount={8}
+      style={{
+        height: Math.min(items.length * BRANCH_ROW_HEIGHT, BRANCH_LIST_MAX_HEIGHT),
+        width: '100%',
+      }}
+    />
+  );
+}
+
 export function BranchSwitcherModal({
   branchSwitcherVisible, setBranchSwitcherVisible,
   branchSearchText, setBranchSearchText,
@@ -1705,7 +1732,7 @@ export function BranchSwitcherModal({
   currentBranch, originalBranch
 }) {
   const searchInputRef = React.useRef(null);
-  const listRef = React.useRef(null);
+  const [opened, setOpened] = React.useState(false);
 
   // 分支数量有限（通常几十到几百），每次输入直接重算即可（单次 < 1ms）
   const filteredBranches = React.useMemo(
@@ -1729,14 +1756,6 @@ export function BranchSwitcherModal({
     const timer = setTimeout(() => searchInputRef.current?.focus?.(), 50);
     return () => clearTimeout(timer);
   }, [branchSwitcherVisible]);
-
-  // 键盘移动选中项时，保证其滚动到可视区域（虚拟列表用命令式 API）
-  React.useEffect(() => {
-    if (!branchSwitcherVisible) return;
-    const index = filteredBranches.findIndex((item) => item.branch === selectedViewBranch);
-    if (index < 0) return;
-    listRef.current?.scrollToRow?.({ index, align: 'smart' });
-  }, [selectedViewBranch, branchSwitcherVisible, filteredBranches]);
 
   const handleConfirm = () => {
     // 正常流程下选中项一定在结果中；兜底取第一个匹配项
@@ -1785,6 +1804,7 @@ export function BranchSwitcherModal({
       title="切换分支 (仅切换视图，不切换当前分支)"
       rootClassName="app-themed-modal"
       open={branchSwitcherVisible}
+      afterOpenChange={setOpened}
       onOk={handleConfirm}
       onCancel={() => {
         setBranchSearchText('');
@@ -1820,24 +1840,13 @@ export function BranchSwitcherModal({
           </div>
         ) : (
           <>
-            {/* 虚拟列表：只渲染可见行，上千个分支也不会卡住弹窗 */}
-            <VirtualList
-              listRef={listRef}
-              rowCount={filteredBranches.length}
-              rowHeight={BRANCH_ROW_HEIGHT}
-              rowComponent={BranchSwitcherRow}
-              rowProps={{
-                items: filteredBranches,
-                selectedViewBranch,
-                currentBranch,
-                originalBranch,
-                onSelect: setSelectedViewBranch,
-              }}
-              overscanCount={8}
-              style={{
-                height: Math.min(filteredBranches.length * BRANCH_ROW_HEIGHT, BRANCH_LIST_MAX_HEIGHT),
-                width: '100%',
-              }}
+            <BranchSwitcherList
+              opened={opened}
+              items={filteredBranches}
+              selectedViewBranch={selectedViewBranch}
+              currentBranch={currentBranch}
+              originalBranch={originalBranch}
+              onSelect={setSelectedViewBranch}
             />
             <div style={{ marginTop: 8, fontSize: 12, color: 'var(--app-text-tertiary)', textAlign: 'right' }}>
               ↑↓ 选择 · Enter 确认

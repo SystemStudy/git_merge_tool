@@ -6,7 +6,7 @@ const { simpleGit } = require('simple-git');
 const fs = require('fs');
 const fsPromises = require('fs').promises;
 const http = require('http');
-const { initLogger, getLogFilePath, closeLogger } = require('./logger');
+const { initLogger, logRendererMessage, getLogFilePath, closeLogger } = require('./logger');
 
 // IPC handler 模块
 const registerGitHandlers = require('./ipc-handlers/ipc-git-operations');
@@ -325,6 +325,8 @@ function createWindow() {
     ensureWindowVisible();
   });
 
+  mainWindow.webContents.on('console-message', logRendererMessage);
+
   // 加载应用：异步执行，不阻塞窗口创建与其他初始化
   loadMainContent()
     .catch((error) => {
@@ -335,22 +337,6 @@ function createWindow() {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
-  });
-
-  mainWindow.webContents.on('console-message', (event, level, message, line, sourceId) => {
-    const levelMap = { 0: 'LOG', 1: 'WARN', 2: 'ERROR', 3: 'INFO', 4: 'DEBUG' };
-    const levelName = levelMap[level] || 'LOG';
-    const prefix = `[Renderer] ${sourceId}:${line}`;
-    switch (levelName) {
-      case 'ERROR':
-        console.error(prefix, message);
-        break;
-      case 'WARN':
-        console.debug(prefix, message);
-        break;
-      default:
-        console.debug(prefix, message);
-    }
   });
 }
 

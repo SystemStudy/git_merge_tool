@@ -16,7 +16,7 @@ function initLogger() {
   }
   initialized = true;
 
-  // 不注入 renderer preload：本项目 preload 由 public/preload.js 自行实现，renderer 日志无需落盘
+  // 使用项目自己的 preload，渲染进程日志通过 webContents 的 console-message 转发。
   log.initialize({ preload: false });
 
   // 级别过滤：开发环境 debug，生产环境 warn
@@ -42,6 +42,14 @@ function initLogger() {
   log.debug(`[Logger] 日志目录: ${path.dirname(getLogFilePath())}`);
 }
 
+// Electron 28 的 console-message 级别依次为 verbose、info、warning、error。
+const rendererLevels = ['debug', 'info', 'warn', 'error'];
+
+function logRendererMessage(_event, level, message, line, sourceId) {
+  const method = rendererLevels[level] || 'debug';
+  log[method](`[Renderer] ${sourceId}:${line}`, message);
+}
+
 function getLogFilePath() {
   return log.transports.file.getFile().path;
 }
@@ -50,4 +58,4 @@ function closeLogger() {
   // electron-log 文件 transport 默认同步写入，无需手动关闭
 }
 
-module.exports = { initLogger, getLogFilePath, closeLogger };
+module.exports = { initLogger, logRendererMessage, getLogFilePath, closeLogger };
