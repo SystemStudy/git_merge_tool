@@ -46,6 +46,36 @@ function locateDesktopDsh() {
     }
   }
 
+  if (process.platform === 'darwin') {
+    const appRoots = ['/Applications', path.join(os.homedir(), 'Applications')];
+    const appNames = ['DeepSeek Harness', 'DeepSeek', 'DSH'];
+    for (const root of appRoots) {
+      for (const appName of appNames) {
+        const contentsDir = path.join(root, `${appName}.app`, 'Contents');
+        const exe = path.join(contentsDir, 'MacOS', appName);
+        const binJs = path.join(
+          contentsDir,
+          'Resources',
+          'app.asar',
+          'dsh',
+          'node_modules',
+          '@deepseek-ai',
+          'dsh',
+          'lib',
+          'bin.js'
+        );
+        try {
+          if (fs.existsSync(exe)) {
+            return { exe, binJs };
+          }
+        } catch {
+          // 继续尝试下一个候选
+        }
+      }
+    }
+    return null;
+  }
+
   const dirs = [
     process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek'),
     process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness'),
@@ -243,12 +273,12 @@ const TOOL_DEFS = [
     label: 'Codex (ChatGPT CLI)',
     command: 'codex',
     buildArgs: ({ cwd }) => ([
+      // --ask-for-approval 是 codex 顶层参数，必须位于 exec 子命令之前
+      '--ask-for-approval', 'never',
       'exec',
       '-C', cwd,
       // 允许在工作区内改文件、执行命令；越界（写工作区外、联网）仍需审批
       '--sandbox', 'workspace-write',
-      // 无人值守：不等待审批
-      '--ask-for-approval', 'never',
       '--json',
       // 末尾的 - 表示 prompt 从 stdin 读取，避免任务内容进入命令行被 shell 解析
       '-',
@@ -258,10 +288,10 @@ const TOOL_DEFS = [
      * --skip-git-repo-check 允许在非 git 目录下跑探测，避免依赖当前打开的项目。
      */
     buildProbeArgs: ({ cwd }) => ([
+      '--ask-for-approval', 'never',
       'exec',
       '-C', cwd,
       '--sandbox', 'read-only',
-      '--ask-for-approval', 'never',
       '--skip-git-repo-check',
       '--json',
       '-',
@@ -279,7 +309,11 @@ const TOOL_DEFS = [
           continue;
         }
         const type = event.type || event.msg?.type || '';
-        const text = event.message || event.text || event.msg?.message || '';
+        const item = event.item || event.msg?.item;
+        const itemText = item && (item.type === 'agent_message' || item.type === 'assistant_message')
+          ? (item.text || item.message || '')
+          : '';
+        const text = event.message || event.text || event.msg?.message || itemText || '';
         if (typeof text === 'string' && text.trim()) {
           summary = text.trim();
         }
@@ -353,26 +387,107 @@ const TOOL_DEFS = [
 ];
 
 /**
- * 生成探测候选：命令名本身（依赖 PATH）+ 常见 npm 全局安装位置。
+ * 返回常见 CLI 安装目录，用于补偿 Electron 从 GUI 启动（尤其是 macOS 双击 .app）
+ * 时未继承完整用户 PATH 的问题。
+ */
+function getCommonToolDirs() {
+  const home = os.homedir();
+  if (process.platform === 'win32') {
+    return [
+      process.env.APPDATA && path.join(process.env.APPDATA, 'npm'),
+      process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'npm'),
+      process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'nodejs'),
+      process.env['ProgramFiles(x86)'] && path.join(process.env['ProgramFiles(x86)'], 'nodejs'),
+      'D:\\nodejs',
+      'C:\\nodejs',
+      process.env.USERPROFILE && path.join(process.env.USERPROFILE, 'AppData', 'Roaming', 'npm'),
+      process.env.USERPROFILE && path.join(process.env.USERPROFILE, '.local', 'bin'),
+    ].filter(Boolean);
+  }
+
+  const dirs = [
+    '/opt/homebrew/bin',
+    '/opt/homebrew/sbin',
+    '/usr/local/bin',
+    '/usr/bin',
+    home && path.join(home, '.local', 'bin'),
+    home && path.join(home, '.npm-global', 'bin'),
+    home && path.join(home, '.volta', 'bin'),
+    home && path.join(home, '.asdf', 'shims'),
+    home && path.join(home, '.mise', 'shims'),
+    home && path.join(home, '.fnm', 'current', 'bin'),
+    home && path.join(home, 'bin'),
+  ].filter(Boolean);
+
+  // 兼容 nvm 安装的全局 CLI（按版本目录倒序优先取较新版本）
+  if (home) {
+    const nvmRoot = path.join(home, '.nvm', 'versions', 'node');
+    try {
+      if (fs.existsSync(nvmRoot)) {
+        const versions = fs.readdirSync(nvmRoot).sort().reverse();
+        for (const ver of versions) {
+          const binDir = path.join(nvmRoot, ver, 'bin');
+          if (fs.existsSync(binDir)) dirs.push(binDir);
+        }
+      }
+    } catch {
+      // 忽略 nvm 目录扫描异常
+    }
+  }
+
+  return dirs;
+}
+
+/**
+ * 构造补全 PATH 后的子进程环境变量。
+ * macOS 双击 .app 启动时 process.env.PATH 仅含 /usr/bin:/bin:/usr/sbin:/sbin，
+ * 不仅找不到 /opt/homebrew/bin 下的 CLI，CLI 内部调用 node/git/rg 等子命令也会失败。
+ */
+function buildAugmentedEnv(baseEnv, resolvedCommand) {
+  const env = { ...(baseEnv || process.env) };
+  const pathKey = process.platform === 'win32'
+    ? (Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'Path')
+    : 'PATH';
+  const existing = String(env[pathKey] || '')
+    .split(path.delimiter)
+    .filter(Boolean);
+  const seen = new Set(existing);
+  const extra = [];
+
+  if (resolvedCommand && path.isAbsolute(resolvedCommand)) {
+    const cmdDir = path.dirname(resolvedCommand);
+    if (cmdDir && !seen.has(cmdDir)) {
+      seen.add(cmdDir);
+      extra.push(cmdDir);
+    }
+  }
+  for (const dir of getCommonToolDirs()) {
+    if (seen.has(dir)) continue;
+    try {
+      if (fs.existsSync(dir)) {
+        seen.add(dir);
+        extra.push(dir);
+      }
+    } catch {
+      // 忽略无权限目录
+    }
+  }
+
+  if (extra.length > 0) {
+    env[pathKey] = [...existing, ...extra].join(path.delimiter);
+  }
+  return env;
+}
+
+/**
+ * 生成探测候选：命令名本身（依赖 PATH）+ 常见安装位置。
  * Electron 从 GUI 启动时未必继承完整的用户 PATH，因此需要回退到已知安装目录。
  */
 function buildCandidates(command) {
   const names = process.platform === 'win32'
     ? [`${command}.cmd`, `${command}.exe`, command]
     : [command];
-  const dirs = [
-    process.env.APPDATA && path.join(process.env.APPDATA, 'npm'),
-    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'npm'),
-    process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'nodejs'),
-    process.env['ProgramFiles(x86)'] && path.join(process.env['ProgramFiles(x86)'], 'nodejs'),
-    'D:\\nodejs',
-    'C:\\nodejs',
-    process.env.USERPROFILE && path.join(process.env.USERPROFILE, 'AppData', 'Roaming', 'npm'),
-    process.env.USERPROFILE && path.join(process.env.USERPROFILE, '.local', 'bin'),
-    '/usr/local/bin',
-    '/opt/homebrew/bin',
-    '/usr/bin',
-  ].filter(Boolean);
+  const dirs = getCommonToolDirs();
 
   const candidates = [];
   // PATH 优先：直接给命令名，交给 shell 解析
@@ -385,7 +500,55 @@ function buildCandidates(command) {
       }
     }
   }
+
+  // 兜底：若全局 npm 包 @deepseek-ai/dsh 已安装但 bin 软链缺失（如安装中断遗留临时软链），直接回退到包入口脚本
+  if (command === 'dsh' && process.platform !== 'win32') {
+    const home = os.homedir();
+    const dshEntryCandidates = [
+      '/opt/homebrew/lib/node_modules/@deepseek-ai/dsh/lib/bin.js',
+      '/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js',
+      home && path.join(home, '.npm-global', 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'),
+    ].filter(Boolean);
+    for (const entry of dshEntryCandidates) {
+      if (fs.existsSync(entry) && !candidates.some((c) => c.cmd === entry)) {
+        candidates.push({ cmd: entry, fromPath: false });
+      }
+    }
+  }
+
   return candidates;
+}
+
+/**
+ * 解析 CLI 实际可执行路径：
+ * 优先检查当前 PATH；若不在 PATH 中（如 macOS GUI 启动），回退到 buildCandidates 命中的绝对路径。
+ */
+function resolveExecutable(command) {
+  if (!command || /[\\/]/.test(command)) return command;
+  const names = process.platform === 'win32'
+    ? [`${command}.cmd`, `${command}.exe`, command]
+    : [command];
+  const pathKey = process.platform === 'win32'
+    ? (Object.keys(process.env).find((k) => k.toLowerCase() === 'path') || 'Path')
+    : 'PATH';
+  const pathDirs = String(process.env[pathKey] || '')
+    .split(path.delimiter)
+    .filter(Boolean);
+
+  for (const dir of pathDirs) {
+    for (const name of names) {
+      try {
+        if (fs.existsSync(path.join(dir, name))) {
+          return command;
+        }
+      } catch {
+        // 继续尝试下一个目录
+      }
+    }
+  }
+
+  const fallback = buildCandidates(command).find((c) => !c.fromPath);
+  return fallback ? fallback.cmd : command;
 }
 
 /**
@@ -477,7 +640,10 @@ async function detectTools() {
 
     if (!found) {
       for (const candidate of buildCandidates(def.command)) {
-        const probe = await runOnce(candidate.cmd, ['--version'], { timeoutMs: 20000 });
+        const probe = await runOnce(candidate.cmd, ['--version'], {
+          timeoutMs: 20000,
+          env: candidate.fromPath ? process.env : buildAugmentedEnv(process.env, candidate.cmd),
+        });
         if (probe.ok && String(probe.stdout).trim()) {
           found = {
             id: def.id,
@@ -682,10 +848,12 @@ function prepareInvocation(def, cwd) {
       context.prefixArgs = [desktop.binJs];
       command = desktop.exe;
       context.desktopHosted = true;
+    } else {
+      command = resolveExecutable(def.command);
     }
     context.patchFile = ensureDshProviderPatch();
     // DSH 正常情况下由 Desktop 进程注入凭证；本工具是独立进程，需要自行补齐
-    env = { ...process.env };
+    env = buildAugmentedEnv(process.env, command);
     if (context.desktopHosted) {
       env.ELECTRON_RUN_AS_NODE = '1';
     }
@@ -693,6 +861,9 @@ function prepareInvocation(def, cwd) {
     for (const [key, value] of Object.entries(refs)) {
       if (!env[key]) env[key] = value;
     }
+  } else {
+    command = resolveExecutable(def.command);
+    env = buildAugmentedEnv(process.env, command);
   }
   return { context, env, command };
 }
