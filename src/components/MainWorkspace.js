@@ -1618,7 +1618,7 @@ const MainWorkspace = ({
         width={600}
         open={repoManagerVisible}
         onClose={() => setRepoManagerVisible(false)}
-        rootStyle={{ top: 80 }}
+        rootStyle={{ top: window.electronAPI?.platform === 'darwin' ? 56 : 80 }}
       >
         <RemoteReposManager />
       </Drawer>

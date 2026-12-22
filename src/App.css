@@ -75,6 +75,10 @@
   user-select: none;
 }
 
+html[data-platform='darwin'] .canvas-empty {
+  -webkit-app-region: drag;
+}
+
 .canvas-empty-icon {
   width: 52px;
   height: 52px;

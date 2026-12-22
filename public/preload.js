@@ -2,6 +2,9 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 // 暴露API到渲染进程
 contextBridge.exposeInMainWorld('electronAPI', {
+  // 运行平台标识（darwin / win32 / linux），供界面做原生适配
+  platform: process.platform,
+
   // 项目相关
   projects: {
     getRecent: () => ipcRenderer.invoke('get-recent-projects'),

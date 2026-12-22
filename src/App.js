@@ -123,6 +123,8 @@ function App() {
     loadSettings();
   }, [loadSettings]);
 
+  const isMac = window.electronAPI?.platform === 'darwin';
+
   // 把主题的 CSS 变量写到 <html> 上：自定义样式全部引用 --app-* 变量，
   // 写入根节点后弹层（Drawer / Modal 渲染在 body 下）也能读到同一套变量。
   // 字体设置（字体族 / 字号）最后覆盖主题默认值，保证两处来源一致。
@@ -134,6 +136,7 @@ function App() {
     root.style.setProperty('--app-font', fontStack);
     root.style.setProperty('--app-font-size', `${uiFontSize}px`);
     root.setAttribute('data-theme', currentTheme.id);
+    root.setAttribute('data-platform', window.electronAPI?.platform || '');
   }, [currentTheme, fontStack, uiFontSize]);
 
   // 打开设置前所在的画布内容：保存 / 关闭后回到这里
@@ -618,7 +621,8 @@ function App() {
         <FeedbackBridge />
         <UpdateManager />
         <Layout className="app-layout">
-        <CustomTitleBar projectName={titleProjectName} />
+        {/* macOS 使用原生交通灯融入侧边栏，不再渲染 Windows 风格顶部栏 */}
+        {!isMac && <CustomTitleBar projectName={titleProjectName} />}
         <Content className="app-content">
           <div className="app-shell">
             <AppSidebar

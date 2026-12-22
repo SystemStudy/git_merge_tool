@@ -17,6 +17,19 @@
   line-height: 56px;
 }
 
+/* macOS：右侧顶部栏空白区域支持拖拽窗口与双击缩放，按钮与标签保持可点击 */
+html[data-platform='darwin'] .workspace-header {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+html[data-platform='darwin'] .workspace-header button,
+html[data-platform='darwin'] .workspace-header .ant-tag,
+html[data-platform='darwin'] .workspace-header a,
+html[data-platform='darwin'] .workspace-header input {
+  -webkit-app-region: no-drag;
+}
+
 .project-name {
   font-size: calc(var(--app-font-size) + 2px);
   font-weight: 500;

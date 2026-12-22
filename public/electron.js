@@ -291,6 +291,8 @@ async function loadMainContent() {
 
 // 创建主窗口
 function createWindow() {
+  const isMac = process.platform === 'darwin';
+
   mainWindow = new BrowserWindow({
     width: 1400,
     height: 900,
@@ -298,8 +300,16 @@ function createWindow() {
     minHeight: 700,
     title: 'Git合并辅助',
     icon: path.join(__dirname, 'icon.ico'),
-    frame: false,
-    autoHideMenuBar: true,
+    // macOS 使用原生隐藏标题栏 + 交通灯融入左侧边栏；Windows/Linux 保持无边框自定义标题栏
+    ...(isMac
+      ? {
+          titleBarStyle: 'hidden',
+          trafficLightPosition: { x: 16, y: 16 },
+        }
+      : {
+          frame: false,
+          autoHideMenuBar: true,
+        }),
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,

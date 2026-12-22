@@ -17,6 +17,11 @@
   flex-shrink: 0;
 }
 
+html[data-platform='darwin'] .settings-view-header {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
 .settings-view-icon {
   width: 34px;
   height: 34px;

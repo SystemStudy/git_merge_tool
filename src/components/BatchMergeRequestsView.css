@@ -18,6 +18,16 @@
   flex-shrink: 0;
 }
 
+html[data-platform='darwin'] .batch-mr-view-header {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+html[data-platform='darwin'] .batch-mr-view-header button,
+html[data-platform='darwin'] .batch-mr-view-header a {
+  -webkit-app-region: no-drag;
+}
+
 .batch-mr-view-heading {
   display: flex;
   gap: 12px;
