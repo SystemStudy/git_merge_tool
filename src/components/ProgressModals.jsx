@@ -1759,22 +1759,6 @@ export function BranchSwitcherModal({
     return () => clearTimeout(timer);
   }, [branchSwitcherVisible]);
 
-  // 键盘移动选中项时，保证其滚动到可视区域（虚拟列表用命令式 API）。
-  // 使用 requestAnimationFrame 等 VirtualList 完成本轮布局与内部回调刷新后再滚动，
-  // 避免搜索缩小列表后重新打开弹窗时，react-window v2 仍持有旧 itemCount 抛出 RangeError。
-  React.useEffect(() => {
-    if (!branchSwitcherVisible) return undefined;
-    const index = filteredBranches.findIndex((item) => item.branch === selectedViewBranch);
-    if (index < 0 || index >= filteredBranches.length) return undefined;
-    const rafId = requestAnimationFrame(() => {
-      try {
-        listRef.current?.scrollToRow?.({ index, align: 'smart' });
-      } catch (error) {
-        console.warn('[BranchSwitcherModal] scrollToRow 失败:', error);
-      }
-    });
-    return () => cancelAnimationFrame(rafId);
-  }, [selectedViewBranch, branchSwitcherVisible, filteredBranches]);
 
   const handleConfirm = () => {
     // 正常流程下选中项一定在结果中；兜底取第一个匹配项
@@ -1823,6 +1807,7 @@ export function BranchSwitcherModal({
       title="切换分支 (仅切换视图，不切换当前分支)"
       rootClassName="app-themed-modal"
       open={branchSwitcherVisible}
+      afterOpenChange={setOpened}
       destroyOnHidden
       onOk={handleConfirm}
       onCancel={() => {
