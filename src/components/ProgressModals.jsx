@@ -518,7 +518,7 @@ export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert,
 
   return (
     <Modal
-      title={`AI 智能解决冲突${toolLabel ? ` · ${toolLabel}` : ''}`}
+      title={`${mode === 'compat' ? 'AI 修复前端兼容问题' : 'AI 智能解决冲突'}${toolLabel ? ` · ${toolLabel}` : ''}`}
       open={visible}
       closable={false}
       maskClosable={false}
@@ -557,7 +557,9 @@ export function AiResolveProgressModal({ aiResolve, onCancel, onClose, onRevert,
                     <br />
                   </>
                 )}
-                AI 正在分析冲突文件并写回合并结果（已运行 {elapsed} 秒），请勿关闭窗口...
+                {mode === 'compat'
+                  ? `AI 正在分析兼容问题并修复相关文件（已运行 ${elapsed} 秒），请勿关闭窗口...`
+                  : `AI 正在分析冲突文件并写回合并结果（已运行 ${elapsed} 秒），请勿关闭窗口...`}
               </span>
             </div>
             <div

@@ -5,6 +5,7 @@ import { applyBaselineReplacementAndSquash } from '../utils/baselineReplacement'
 import { isMultiLanguageConflict } from '../utils/mergeUtils';
 import { showSkipAbortDialog, sortCommitsByListOrderDesc } from '../utils/workspaceHelpers';
 import { createScopedGitApi } from '../utils/scopedGit';
+import { checkFrontendCompat, commitFrontendCompatFixes, getBlockingCompatFindings } from '../utils/frontendCompat';
 
 /**
  * 执行 cherry-pick 循环（逐 commit cherry-pick + 冲突处理 + 基线替换）
@@ -50,6 +51,9 @@ import { createScopedGitApi } from '../utils/scopedGit';
  * @param {Function} [params.onAiResult] - 每次 AI 处理冲突结束后的回调
  *        ({ branch, sha, success, error, summary, fileNotes, cost, toolLabel }) => void，
  *        调用方可按分支聚合，用于批量处理结束后分组展示与撤回
+ * @param {string} [params.sourceRef] - 来源分支（用于判断是否为新栈 V5.5 来源）
+ * @param {Function} [params.setFrontendCompatModal] - 前端兼容问题弹窗的 state setter
+ * @param {Object} [params.frontendCompatResolveRef] - 等待用户完成兼容修复的 resolver ref
  * @returns {Promise<{aborted: boolean, branchHasError: boolean,
  *          deferredConflict?: {sha: string, conflictedFiles: string[],
  *                              processedHashes: string[], aiFailed?: boolean}}>}
@@ -85,6 +89,9 @@ export async function runCherryPickLoop(params) {
     headless = false,
     cwd = null,
     remote = 'origin',
+    sourceRef = '',
+    setFrontendCompatModal = null,
+    frontendCompatResolveRef = null,
   } = params;
 
   // 并行遴选时所有 git 操作都落在该分支的临时工作区；串行模式返回全局 API
@@ -144,6 +151,203 @@ export async function runCherryPickLoop(params) {
       message.error('操作已终止');
     }
   };
+
+  /**
+   * Helper: 前端向下合并兼容检查（在 cherry-pick 冲突解决完成、基线替换之后、推送/建 MR 之前调用）。
+   *
+   * - 仅当来源为新栈 V5.5 且目标为旧栈时生效（主进程按 package.json 判定），否则直接通过；
+   * - 发现 error 级问题时，弹出与冲突处理一致的交互：手动处理 / AI 处理 / 跳过或终止；
+   * - 手动或 AI 修复完成后把改动并入 HEAD 并重新检查，直到通过或用户跳过/终止；
+   * - 并行 worktree 模式（headless）下不能弹窗（会互相阻塞）：先用已选的 AI 工具自动尝试修复，
+   *   仍失败或不适用则返回 blocked，由调用方中止该分支并进入统一的冲突式处理流程。
+   * @returns {Promise<{passed: boolean, aborted?: boolean, blocked?: boolean, skipped?: boolean,
+   *                    error?: string, result?: object}>}
+   */
+  const runFrontendCompatCheck = async () => {
+    // 没有交互状态引用（例如旧调用方未传入弹窗状态）时不做兼容检查，保持原行为
+    if (!headless && (!setFrontendCompatModal || !frontendCompatResolveRef)) {
+      console.warn(`[${opTimestamp}] [${logPrefix}] 未提供前端兼容检查交互回调，跳过兼容检查`);
+      return { passed: true };
+    }
+    const baseRef = `${remote}/${targetBranch}`;
+    const maxAiAttempts = 3;
+    let aiAttempts = 0;
+    const aiCwd = cwd || aiUi?.cwd || null;
+    const isParallel = aiUi?.parallel === true;
+
+    // 调用当前选定的 AI 工具修复兼容问题；复用与冲突处理相同的 AI 进度弹窗状态
+    const runAiFix = async (tool, blocking, result) => {
+      const toolObj = typeof tool === 'string' ? { id: tool, label: tool } : (tool || aiTool || {});
+      const toolId = toolObj.id || toolObj;
+      const toolLabel = toolObj.label || toolId;
+      const startPatch = {
+        toolLabel,
+        activities: [],
+        finished: false,
+        error: '',
+        summary: '',
+        fileNotes: [],
+        cost: null,
+        canRevert: false,
+      };
+      if (isParallel && aiUi?.updateBranch) {
+        aiUi.updateBranch(targetBranch, { ...startPatch, status: 'running' });
+      } else if (aiUi?.setAiResolve) {
+        aiUi.setAiResolve({ ...startPatch, visible: true, mode: 'compat', branch: targetBranch, taskId: targetBranch });
+      }
+      if (!isParallel) aiUi?.setIsResolving?.(true);
+      let aiRes;
+      try {
+        aiRes = await window.electronAPI.ai.fixFrontendCompat({
+          tool: toolId,
+          branch: targetBranch,
+          findings: blocking,
+          profile: result?.profile || null,
+          baseRef: result?.baseRef || baseRef,
+          cwd: aiCwd,
+          taskId: targetBranch,
+          userPrompt: aiPrompt || '',
+        });
+      } catch (error) {
+        aiRes = { success: false, error: error?.message || String(error) };
+      }
+      if (!isParallel) aiUi?.setIsResolving?.(false);
+      const donePatch = {
+        finished: true,
+        summary: aiRes?.summary || '',
+        fileNotes: aiRes?.fileNotes || [],
+        cost: typeof aiRes?.cost === 'number' ? aiRes.cost : null,
+        error: aiRes?.success ? '' : (aiRes?.error || (aiRes?.cancelled ? '已取消' : 'AI 修复兼容问题失败')),
+      };
+      if (isParallel && aiUi?.updateBranch) {
+        aiUi.updateBranch(targetBranch, { ...donePatch, status: aiRes?.success ? 'done' : 'failed' });
+      } else if (aiUi?.setAiResolve) {
+        // 修复完成后自动关闭 AI 进度弹窗：成功/失败会通过消息提示，随后重新检查并继续交互
+        aiUi.setAiResolve(prev => ({ ...prev, ...donePatch, visible: false }));
+      }
+      return aiRes;
+    };
+
+    for (;;) {
+      if (setProgress) {
+        setProgress(prev => ({ ...prev, status: `前端兼容检查: ${targetBranch}` }));
+      }
+      // 每次重新检查前取当前 HEAD（修复后 --amend 会改变 sha；并行 worktree 中 HEAD 为 detached）
+      let ref = 'HEAD';
+      try {
+        const headInfo = await gitApi.getHeadSha();
+        if (headInfo?.sha) ref = headInfo.sha;
+      } catch (error) {
+        console.warn(`[${opTimestamp}] [${logPrefix}] 获取前端兼容检查 HEAD 失败: ${error.message}`);
+      }
+      let result;
+      try {
+        result = await checkFrontendCompat({ targetBranch, baseRef, ref, sourceRef });
+      } catch (error) {
+        console.error(`[${opTimestamp}] [${logPrefix}] 前端兼容检查异常: ${error.message}`);
+        return { passed: false, blocked: true, error: `前端兼容检查失败：${error.message}` };
+      }
+
+      if (result.status === 'pass' || result.status === 'skipped' || result.status === 'warn') {
+        if (result.status === 'warn') {
+          const warnCount = (result.findings || []).filter((f) => f.severity === 'warn').length;
+          console.warn(`[${opTimestamp}] [${logPrefix}] ${targetBranch} 前端兼容检查有 ${warnCount} 项警告（不阻断合并）`);
+        }
+        return { passed: true, result };
+      }
+
+      const blocking = getBlockingCompatFindings(result);
+
+      // ---------- 并行 worktree 模式：自动用已选 AI 工具修复，不弹窗 ----------
+      if (headless) {
+        if (!aiTool || aiAttempts >= maxAiAttempts) {
+          return {
+            passed: false,
+            blocked: true,
+            result,
+            error: `前端向下合并存在兼容问题（${blocking.length} 项）：${blocking.slice(0, 3).map((f) => f.title).join('；')}`,
+          };
+        }
+        aiAttempts += 1;
+        const aiRes = await runAiFix(aiTool, blocking, result);
+        if (!aiRes?.success) {
+          const errMsg = aiRes?.cancelled ? '已取消' : (aiRes?.error || 'AI 修复兼容问题失败');
+          return { passed: false, blocked: true, result, error: errMsg };
+        }
+        try {
+          const saved = await commitFrontendCompatFixes({ cwd: aiCwd });
+          console.log(`[${opTimestamp}] [${logPrefix}] ${targetBranch} 前端兼容 AI 修复已保存: ${saved.changed ? saved.files.join(', ') : '无改动'}`);
+        } catch (error) {
+          return { passed: false, blocked: true, result, error: `保存兼容修复失败：${error.message}` };
+        }
+        continue;
+      }
+
+      // ---------- 串行/手动模式：弹窗等待用户选择（与冲突处理交互一致） ----------
+      const attemptForModal = aiAttempts;
+      const choice = await new Promise((resolve) => {
+        frontendCompatResolveRef.current = resolve;
+        setFrontendCompatModal({
+          visible: true,
+          branch: targetBranch,
+          result,
+          attempt: attemptForModal,
+        });
+      });
+      setFrontendCompatModal(prev => ({ ...prev, visible: false }));
+
+      const action = choice?.action || 'abort';
+      const errorSummary = `前端向下合并存在兼容问题（${blocking.length} 项）：${blocking.slice(0, 3).map((f) => f.title).join('；')}`;
+      if (action === 'skip') {
+        return { passed: false, blocked: true, skipped: true, result, error: errorSummary };
+      }
+      if (action === 'abort') {
+        return { passed: false, blocked: true, aborted: true, result, error: errorSummary };
+      }
+      if (action === 'manual') {
+        // 手动处理：用户已用外部编辑器修改并保存文件，把改动并入 HEAD 后重新检查
+        try {
+          const saved = await commitFrontendCompatFixes({ cwd });
+          if (saved.changed) {
+            message.success(`已保存兼容修复（${saved.files?.length || 0} 个文件），正在重新检查`);
+          } else {
+            message.info('未检测到工作区改动，将重新检查');
+          }
+        } catch (error) {
+          message.error(`保存兼容修复失败：${error.message}`);
+        }
+        continue;
+      }
+      if (action === 'ai') {
+        if (aiAttempts >= maxAiAttempts) {
+          message.warning(`AI 已连续修复 ${maxAiAttempts} 次仍有兼容问题，请手动处理或跳过`);
+          continue;
+        }
+        aiAttempts += 1;
+        const aiRes = await runAiFix(choice.tool, blocking, result);
+        if (!aiRes?.success) {
+          if (aiRes?.cancelled) message.info('已取消 AI 修复');
+          else message.warning(aiRes?.error || 'AI 修复未成功，请手动处理');
+          continue;
+        }
+        try {
+          const saved = await commitFrontendCompatFixes({ cwd });
+          if (saved.changed) {
+            message.success(`AI 已修复兼容问题（${saved.files?.length || 0} 个文件），正在重新检查`);
+          } else {
+            message.warning('AI 未修改任何文件（或兼容问题仍未消除），请手动处理');
+          }
+        } catch (error) {
+          message.error(`保存 AI 修复失败：${error.message}`);
+        }
+        continue;
+      }
+
+      // 未知选择按终止处理
+      return { passed: false, blocked: true, aborted: true, result };
+    }
+  };
+
 
   /**
    * Agent 策略：直接调本机 AI 工具解决当前冲突。
@@ -564,6 +768,49 @@ export async function runCherryPickLoop(params) {
         cwd,
         setProgress: (status) => setProgress(prev => ({ ...prev, status }))
       });
+
+      // 前端向下合并兼容检查（冲突已解决/无冲突之后、推送/建 MR 之前）：
+      // 不通过时支持手动处理或 AI 处理，修复后重新检查；未通过的分支不进入推送阶段。
+      const compatResult = await runFrontendCompatCheck();
+      if (!compatResult.passed) {
+        if (compatResult.aborted) {
+          if (throwOnError) {
+            setProgress(prev => ({ ...prev, visible: false }));
+            message.error('操作已终止');
+            const cancelError = new Error('用户终止操作');
+            // 标记为「前端兼容检查时取消合并」，调用方据此回退本次已合入本地分支的代码
+            cancelError.code = 'FRONTEND_COMPAT_CANCELLED';
+            throw cancelError;
+          }
+          setProgress(prev => ({ ...prev, visible: false }));
+          message.error('操作已终止');
+          if (setLoading) setLoading(false);
+          return {
+            aborted: true,
+            branchHasError: false,
+            compatBlocked: true,
+            compatAborted: true,
+            compatError: compatResult.error || '已取消合并',
+          };
+        }
+        if (compatResult.skipped) {
+          return {
+            aborted: false,
+            branchHasError: false,
+            compatBlocked: true,
+            compatSkipped: true,
+            compatError: compatResult.error || '前端向下合并兼容检查未通过（已跳过修复）',
+          };
+        }
+        const compatError = compatResult.error || '前端向下合并兼容检查未通过';
+        return {
+          aborted: false,
+          branchHasError: true,
+          headlessError: compatError,
+          compatBlocked: true,
+          compatError,
+        };
+      }
       // 回调通知调用方：分支成功
       await onBranchSuccess();
       console.log(`[${opTimestamp}] [${logPrefix}] ${targetBranch} cherry-pick 成功`);

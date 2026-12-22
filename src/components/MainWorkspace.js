@@ -37,6 +37,7 @@ import {
 import { useDetectOperations } from '../hooks/useDetectOperations';
 import { useCherryPickAndPush } from '../hooks/useCherryPickAndPush';
 import { useCreateMergeBranch } from '../hooks/useCreateMergeBranch';
+import { FrontendCompatModal } from './FrontendCompatModal';
 
 const { Header, Content } = Layout;
 
@@ -182,6 +183,9 @@ const MainWorkspace = ({
   const [versionDetectProgress, setVersionDetectProgress] = useState({ visible: false, current: 0, total: 0, status: '' });
   const [versionDetectResultModal, setVersionDetectResultModal] = useState({ visible: false, results: [] });
   const [conflictModal, setConflictModal] = useState({ visible: false, files: [], branch: '', sha: '' });
+  // 前端向下合并兼容检查未通过：兼容问题弹窗状态与等待用户处理的 resolver（交互与冲突处理一致）
+  const [frontendCompatModal, setFrontendCompatModal] = useState({ visible: false, branch: '', result: null, attempt: 0, markedFiles: {} });
+  const frontendCompatResolveRef = useRef(null);
   const [, setConflictAutoMerging] = useState(false);
   const conflictResolveRef = useRef(null);
   // AI 智能解决冲突：可用工具列表 + 执行中的进度状态
@@ -338,9 +342,42 @@ const MainWorkspace = ({
     conflictResolveRef.current?.('abort');
   };
 
+  // ---------------- 前端向下合并兼容问题：手动 / AI 处理（交互与冲突处理一致） ----------------
+  const handleFrontendCompatOpenFile = async (filePath) => {
+    const result = await window.electronAPI.system.openFileInEditor(filePath);
+    if (!result?.success) {
+      message.error(result?.error || '打开文件失败');
+    }
+  };
+
+  const handleFrontendCompatMarkResolved = (filePath) => {
+    setFrontendCompatModal(prev => ({
+      ...prev,
+      markedFiles: { ...(prev.markedFiles || {}), [filePath]: true },
+    }));
+  };
+
+  const handleFrontendCompatManualConfirm = () => {
+    const resolve = frontendCompatResolveRef.current;
+    frontendCompatResolveRef.current = null;
+    resolve?.({ action: 'manual' });
+  };
+
+  const handleFrontendCompatAiResolve = (tool) => {
+    const resolve = frontendCompatResolveRef.current;
+    frontendCompatResolveRef.current = null;
+    resolve?.({ action: 'ai', tool });
+  };
+
+  const handleFrontendCompatCancel = () => {
+    const resolve = frontendCompatResolveRef.current;
+    frontendCompatResolveRef.current = null;
+    resolve?.({ action: 'abort' });
+  };
+
   // 冲突弹窗出现时探测本机可用的 AI CLI（一次即可，结果缓存到组件卸载）
   useEffect(() => {
-    if (!conflictModal.visible || aiTools.length > 0) return;
+    if ((!conflictModal.visible && !frontendCompatModal.visible) || aiTools.length > 0) return;
     let cancelled = false;
     (async () => {
       try {
@@ -356,7 +393,7 @@ const MainWorkspace = ({
       }
     })();
     return () => { cancelled = true; };
-  }, [conflictModal.visible, aiTools.length]);
+  }, [conflictModal.visible, frontendCompatModal.visible, aiTools.length]);
 
   // 订阅主进程推送的 AI 执行活动（思考 / 工具调用 / 回答）
   useEffect(() => {
@@ -1374,6 +1411,8 @@ const MainWorkspace = ({
     setConflictModal,
     handleAutoMergeLanguageFiles,
     conflictResolveRef,
+    setFrontendCompatModal,
+    frontendCompatResolveRef,
     loadCurrentBranch,
     loadCommits,
     findCommitByHash,
@@ -1416,6 +1455,8 @@ const MainWorkspace = ({
     setConflictModal,
     handleAutoMergeLanguageFiles,
     conflictResolveRef,
+    setFrontendCompatModal,
+    frontendCompatResolveRef,
     findCommitByHash,
     commitList: filteredCommits,
     loadCurrentBranch,
@@ -1596,6 +1637,16 @@ const MainWorkspace = ({
         aiResolving={aiResolving}
         onAiResolve={handleAiResolve}
       />
+      <FrontendCompatModal
+        frontendCompatModal={frontendCompatModal}
+        aiTools={aiTools}
+        aiResolving={aiResolving}
+        onOpenFile={handleFrontendCompatOpenFile}
+        onMarkResolved={handleFrontendCompatMarkResolved}
+        onConfirmManual={handleFrontendCompatManualConfirm}
+        onAiResolve={handleFrontendCompatAiResolve}
+        onCancel={handleFrontendCompatCancel}
+      />
       <AiResolveProgressModal
         aiResolve={aiResolve}
         onCancel={handleAiResolveCancel}
@@ -1618,7 +1669,6 @@ const MainWorkspace = ({
       <ChangeDetectResultModal changeDetectResultModal={changeDetectResultModal} setChangeDetectResultModal={setChangeDetectResultModal} />
       <VersionDetectProgressModal versionDetectProgress={versionDetectProgress} />
       <VersionDetectResultModal versionDetectResultModal={versionDetectResultModal} setVersionDetectResultModal={setVersionDetectResultModal} />
-
       {/* 分支切换 Modal */}
       <BranchSwitcherModal
         branchSwitcherVisible={branchSwitcherVisible}

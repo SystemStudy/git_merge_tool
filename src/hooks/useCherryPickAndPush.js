@@ -38,6 +38,9 @@ export const useCherryPickAndPush = ({
   setConflictModal,
   handleAutoMergeLanguageFiles,
   conflictResolveRef,
+  // 前端向下合并兼容检查：问题弹窗状态与等待用户处理的 resolver（与冲突处理交互一致）
+  setFrontendCompatModal,
+  frontendCompatResolveRef,
   loadCurrentBranch,
   loadCommits,
   findCommitByHash,
@@ -96,6 +99,11 @@ export const useCherryPickAndPush = ({
 
     // 存储成功 cherry-pick 的分支，用于第二阶段推送
     const cherryPickedBranches = [];
+    // 本次操作中每个目标分支「被合入前」的 HEAD sha（forceSync 之后、cherry-pick 之前），
+    // 前端兼容检查未通过、用户取消合并时按它回退本地分支代码。
+    const branchBaselines = new Map();
+    // 已经推送成功的分支（不再回退）
+    const pushedBranches = new Set();
     const originalBranch = currentBranch;
     // 本次自动创建的 stash 引用，用于结束时精确恢复（为空表示没有需要恢复的 stash）
     let stashRef = null;
@@ -155,6 +163,7 @@ export const useCherryPickAndPush = ({
           });
 
           console.log(`[${opTimestamp}] [handleCherryPickAndPush] ${targetBranch} 推送成功（${pushTarget.remote}/${pushTarget.remoteBranch}）`);
+          pushedBranches.add(targetBranch);
           return true;
         } catch (error) {
           console.error(`[${opTimestamp}] [handleCherryPickAndPush] ${targetBranch} 推送失败:`, error);
@@ -181,6 +190,42 @@ export const useCherryPickAndPush = ({
           }
         } catch (error) {
           console.warn(`[${opTimestamp}] [handleCherryPickAndPush] 回滚 ${item.targetBranch} 异常: ${error.message}`);
+        }
+      };
+
+      // 取消合并（前端兼容检查未通过时用户点取消）：把本次已合入、但尚未推送的本地目标分支
+      // 全部重置回合入前的 HEAD，丢弃本次 cherry-pick/修复产生的提交；已推送的分支不回退。
+      const rollbackUnpushedBranches = async () => {
+        const rollbackTimestamp = new Date().toISOString();
+        let currentBranchName = '';
+        try {
+          currentBranchName = await window.electronAPI.git.getCurrentBranch();
+        } catch (error) {
+          console.warn(`[${rollbackTimestamp}] [handleCherryPickAndPush] 读取当前分支失败: ${error.message}`);
+        }
+        const entries = [...branchBaselines.entries()].filter(([branch]) => !pushedBranches.has(branch));
+        // 先回退当前所在分支：它上面可能还有未提交的手动修复改动，先 reset 干净才能切换到其它分支
+        entries.sort(([a], [b]) => (a === currentBranchName ? -1 : b === currentBranchName ? 1 : 0));
+        let rolledBack = 0;
+        for (const [branch, baseline] of entries) {
+          try {
+            if (branch !== currentBranchName) {
+              await window.electronAPI.git.checkout(branch);
+              currentBranchName = branch;
+            }
+            const resetResult = await window.electronAPI.git.resetHard(baseline);
+            if (resetResult?.success === false) {
+              console.warn(`[${rollbackTimestamp}] [handleCherryPickAndPush] 回退本地分支 ${branch} 失败: ${resetResult.error}`);
+            } else {
+              rolledBack += 1;
+              console.log(`[${rollbackTimestamp}] [handleCherryPickAndPush] 已取消合并，本地分支 ${branch} 回退到 ${String(baseline).slice(0, 8)}`);
+            }
+          } catch (error) {
+            console.warn(`[${rollbackTimestamp}] [handleCherryPickAndPush] 回退本地分支 ${branch} 异常: ${error.message}`);
+          }
+        }
+        if (rolledBack > 0) {
+          message.warning(`已取消合并，已回退 ${rolledBack} 个本地目标分支到本次合并前的状态`);
         }
       };
 
@@ -221,6 +266,9 @@ export const useCherryPickAndPush = ({
             branchSucceeded = true;
           },
           conflictResolveRef,
+          setFrontendCompatModal,
+          frontendCompatResolveRef,
+          sourceRef: viewBranch || currentBranch,
           setConflictModal,
           setLoading,
           results,
@@ -243,7 +291,14 @@ export const useCherryPickAndPush = ({
           aiPrompt: settings?.aiConflictPrompt || '',
         });
 
-        if (loopResult.aborted) return { aborted: true };
+        if (loopResult.aborted) return { aborted: true, compatAborted: Boolean(loopResult.compatAborted) };
+        if (loopResult.compatBlocked) {
+          results.push({
+            success: false,
+            targetBranch,
+            error: loopResult.compatError || '前端向下合并兼容检查未通过',
+          });
+        }
 
         return {
           aborted: false,
@@ -328,6 +383,7 @@ export const useCherryPickAndPush = ({
 
         // 记录遴选前 HEAD sha，用于后续版本替换的文件 diff 范围与 squash 基点
         const beforePickSha = (await window.electronAPI.git.getHeadSha()).sha;
+        branchBaselines.set(targetBranch, beforePickSha);
 
         // 逐 commit cherry-pick + 冲突处理 + 基线替换（抽取到公共函数）
         const loopResult = await runCherryPickLoop({
@@ -346,6 +402,9 @@ export const useCherryPickAndPush = ({
             cherryPickedBranches.push(targetBranch);
           },
           conflictResolveRef,
+          setFrontendCompatModal,
+          frontendCompatResolveRef,
+          sourceRef: viewBranch || currentBranch,
           setConflictModal,
           setLoading,
           results,
@@ -380,7 +439,28 @@ export const useCherryPickAndPush = ({
           continue;
         }
 
-        if (loopResult.aborted) return;
+        if (loopResult.aborted) {
+          if (loopResult.compatAborted) await rollbackUnpushedBranches();
+          return;
+        }
+
+        if (loopResult.compatBlocked) {
+          // 前端向下合并兼容检查未通过（用户跳过修复，或 AI 多次修复仍失败）：
+          // 该分支不进入推送阶段，失败原因写入结果汇总。
+          const compatError = loopResult.compatError || '前端向下合并兼容检查未通过，已跳过推送';
+          results.push({
+            success: false,
+            targetBranch,
+            error: compatError,
+          });
+          message.warning(`分支 ${targetBranch} ${compatError}`);
+          setCherryPickProgress(prev => ({
+            ...prev,
+            current: currentOp,
+            results: [...results],
+          }));
+          continue;
+        }
 
         setCherryPickProgress(prev => ({
           ...prev,
@@ -499,7 +579,10 @@ export const useCherryPickAndPush = ({
             }));
 
             const branchResult = await processDeferredBranch(item, { strategy: 'manual' });
-            if (branchResult.aborted) return;
+            if (branchResult.aborted) {
+              if (branchResult.compatAborted) await rollbackUnpushedBranches();
+              return;
+            }
 
             if (branchResult.succeeded) {
               await pushSingleBranch(item.targetBranch);
@@ -614,6 +697,9 @@ export const useCherryPickAndPush = ({
                 skipHashes: item.conflict.processedHashes,
                 onBranchSuccess: async () => { branchSucceeded = true; },
                 conflictResolveRef,
+                setFrontendCompatModal,
+                frontendCompatResolveRef,
+                sourceRef: viewBranch || currentBranch,
                 setConflictModal,
                 setLoading,
                 results,
@@ -964,6 +1050,9 @@ export const useCherryPickAndPush = ({
                   retrySucceeded = true;
                 },
                 conflictResolveRef,
+                setFrontendCompatModal,
+                frontendCompatResolveRef,
+                sourceRef: viewBranch || currentBranch,
                 setConflictModal,
                 setLoading,
                 results,
@@ -976,9 +1065,18 @@ export const useCherryPickAndPush = ({
                 aiPrompt: settings?.aiConflictPrompt || '',
               });
 
-              if (retryResult.aborted) return;
+              if (retryResult.aborted) {
+                if (retryResult.compatAborted) await rollbackUnpushedBranches();
+                return;
+              }
 
-              if (retrySucceeded) {
+              if (retryResult.compatBlocked) {
+                results.push({
+                  success: false,
+                  targetBranch,
+                  error: retryResult.compatError || '前端向下合并兼容检查未通过',
+                });
+              } else if (retrySucceeded) {
                 await pushSingleBranch(targetBranch);
               }
 

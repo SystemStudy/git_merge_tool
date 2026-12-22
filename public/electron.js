@@ -18,6 +18,7 @@ const registerVersionJsonHandlers = require('./ipc-handlers/ipc-version-json');
 const registerUpdaterHandlers = require('./ipc-handlers/ipc-updater');
 const registerAiConflictHandlers = require('./ipc-handlers/ipc-ai-conflict');
 const registerWorktreeHandlers = require('./ipc-handlers/ipc-worktree');
+const registerFrontendCheckHandlers = require('./ipc-handlers/ipc-frontend-check');
 const projectStore = require('./project-store');
 
 // 禁用 git 的交互式凭证提示：在子进程环境层面关闭，避免 git 在无终端环境下阻塞等待输入
@@ -612,6 +613,12 @@ function setupIpcHandlers() {
     getGitAt,
     resolveWorktreeCwd,
     getWindow: () => mainWindow
+  });
+  // 前端代码向下合并兼容检查（只读静态检查；不修改工作区）
+  registerFrontendCheckHandlers(ipcMain, {
+    getGit,
+    getProjectPath,
+    resolveWorktreeCwd,
   });
   updateController = registerUpdaterHandlers(ipcMain, {
     getWindow: () => mainWindow

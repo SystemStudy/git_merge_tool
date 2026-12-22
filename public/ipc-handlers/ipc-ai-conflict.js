@@ -562,6 +562,100 @@ function buildPrompt({ conflictFiles, branch, source, userPrompt }) {
   return parts.join('\n');
 }
 
+const FRONTEND_COMPAT_BUILTIN_RULES = `请按目标旧栈实际版本的 API / 依赖规范修复上面列出的前端兼容问题：
+1. 逐个阅读相关文件，修复静态检查报出的错误（import、API 调用、package.json 依赖/脚本/构建配置等）；
+2. 严格以目标分支合并前的 package.json 依赖版本与构建配置为准：不要升级 React、react-router-dom、react-redux、redux、antd、@lui/*、@ekp-infra/*、@lpack/*、typescript、@reduxjs/toolkit 等依赖，不要新增依赖；
+3. 如果 package.json / lpack.config 等配置文件被带入了 V5.5 的新栈依赖升级、pnpm 脚本、packageManager、workspace: 协议、pm 配置等，按目标基线恢复为旧栈兼容写法；
+4. 只修改与上面错误相关的文件，不要修改无关文件，不要新建无关文件；
+5. 不要执行 git add、git commit、git reset 或切换分支 —— 重新检查、暂存与提交由外层工具负责；
+6. 不要修改 .git 目录下的任何内容。
+
+【输出格式要求】完成后，请严格按下面的格式逐文件说明，不要增删标题层级：
+### <该文件的相对路径>
+<这个文件改了什么、为什么，2-4 句中文>
+
+### <下一个文件的相对路径>
+<说明>`;
+
+/** 组装「修复前端向下合并兼容问题」发给 AI 的提示词 */
+function buildFrontendCompatPrompt({ findings = [], branch = '', profile = null, targetManifestText = '', userPrompt = '' }) {
+  const items = findings.slice(0, 60).map((finding, index) => {
+    const location = finding.file
+      ? `${finding.file}${finding.line ? `:${finding.line}` : ''}`
+      : '(未指定文件)';
+    const parts = [
+      `${index + 1}. ${location} ${finding.title || ''}`.trim(),
+      finding.message ? `说明：${finding.message}` : '',
+      finding.suggestion ? `建议：${finding.suggestion}` : '',
+      finding.snippet ? `代码片段：${String(finding.snippet).slice(0, 240)}` : '',
+    ].filter(Boolean);
+    return parts.join('\n   ');
+  }).join('\n');
+
+  const versionBits = profile ? [
+    ['包管理器', profile.packageManager],
+    ['React', profile.react],
+    ['react-dom', profile.reactDom],
+    ['react-router-dom', profile.reactRouterDom],
+    ['react-redux', profile.reactRedux],
+    ['redux', profile.redux],
+    ['@rematch/core', profile.rematch],
+    ['@reduxjs/toolkit', profile.toolkit],
+    ['antd', profile.antd],
+    ['TypeScript', profile.typescript],
+    ['@ekp-infra/common', profile.common],
+  ].filter(([, value]) => value).map(([name, value]) => `${name}: ${value}`).join('；') : '';
+
+  const parts = [
+    `当前正在把较新栈（V5.5）代码回移到目标旧栈分支 ${branch || ''}。静态前端兼容检查发现以下 ${findings.length} 项错误：`,
+    '',
+    items,
+    '',
+    versionBits ? `目标分支基线版本：${versionBits}` : '',
+    targetManifestText
+      ? `【目标分支合并前的 package.json（依赖版本、scripts、packageManager 以它为准）】\n${targetManifestText}`
+      : '',
+    '',
+    FRONTEND_COMPAT_BUILTIN_RULES,
+  ];
+
+  if (typeof userPrompt === 'string' && userPrompt.trim()) {
+    parts.push(
+      '',
+      '【额外要求】以下是使用者补充的说明，请在不违反上述规则的前提下遵循：',
+      userPrompt.trim(),
+    );
+  }
+  return parts.join('\n');
+}
+
+/** 统一创建 AI 活动推送函数（冲突处理与前端兼容修复共用协议） */
+function createAiProgressSender({ event, getWindow, timestamp, taskId, logLabel }) {
+  let progressCount = 0;
+  const startedAt = Date.now();
+  return (data) => {
+    progressCount += 1;
+    if (progressCount <= 3 || progressCount % 10 === 0) {
+      console.debug(`[${timestamp}] [${logLabel}] 推送 #${progressCount} ${data.kind} (${taskId}) @+${Date.now() - startedAt}ms`);
+    }
+    try {
+      const target = event?.sender;
+      if (target && !target.isDestroyed()) {
+        target.send('ai-resolve-progress', { ...data, taskId });
+      } else {
+        const win = getWindow?.();
+        if (win && !win.isDestroyed()) {
+          win.webContents.send('ai-resolve-progress', { ...data, taskId });
+        } else {
+          console.warn(`[${timestamp}] [${logLabel}] 无可用的渲染进程，丢弃活动: ${data.kind}`);
+        }
+      }
+    } catch (error) {
+      console.error(`[${timestamp}] [${logLabel}] 推送活动失败: ${error.message}`);
+    }
+  };
+}
+
 /** 删除本次运行生成的临时 provider 补丁文件（用户 profile 未被修改） */
 function cleanupPatchFile(patchFile) {
   if (!patchFile) return;
@@ -616,7 +710,7 @@ function prepareInvocation(def, cwd) {
  * @param {string} [params.taskId] - 任务标识（并行分支时用分支名，用于取消与进度区分）
  * @returns {Promise<{success: boolean, summary?: string, error?: string, cancelled?: boolean}>}
  */
-function runAiResolve({ tool, conflictFiles, branch, source, cwd, onProgress, userPrompt, taskId }, timeoutMs = DEFAULT_TIMEOUT_MS) {
+function runAiResolve({ tool, conflictFiles, branch, source, cwd, onProgress, userPrompt, taskId, promptOverride }, timeoutMs = DEFAULT_TIMEOUT_MS) {
   const def = TOOL_DEFS.find((item) => item.id === tool);
   if (!def) {
     return Promise.resolve({ success: false, error: `不支持的 AI 工具: ${tool}` });
@@ -627,7 +721,9 @@ function runAiResolve({ tool, conflictFiles, branch, source, cwd, onProgress, us
 
   const { context, env, command } = prepareInvocation(def, cwd);
   const args = def.buildArgs(context);
-  const prompt = buildPrompt({ conflictFiles, branch, source, userPrompt });
+  const prompt = typeof promptOverride === 'string' && promptOverride.trim()
+    ? promptOverride
+    : buildPrompt({ conflictFiles, branch, source, userPrompt });
 
   return new Promise((resolve) => {
     let child;
@@ -1356,6 +1452,99 @@ module.exports = function registerAiConflictHandlers(ipcMain, { getGit, getProje
       remaining,
       unresolvedByContent,
       stageErrors,
+    };
+  });
+
+  // 让 AI 修复前端向下合并兼容检查发现的问题（非 git 冲突，不需要冲突标记）。
+  // 完成后不 git add / commit，由外层合并流程把改动并入 HEAD 并重新检查。
+  ipcMain.handle('ai-fix-frontend-compat', async (event, payload = {}) => {
+    const timestamp = formatTimestamp();
+    if (!getGit() || !getProjectPath()) {
+      return { success: false, error: '未打开项目' };
+    }
+
+    const cwd = cwdOf(payload.cwd);
+    const git = gitAt(cwd);
+    const findings = Array.isArray(payload.findings)
+      ? payload.findings.filter((item) => item && typeof item === 'object' && item.severity === 'error')
+      : [];
+    if (findings.length === 0) {
+      return { success: false, error: '没有需要修复的前端兼容问题' };
+    }
+    const files = Array.from(new Set(
+      findings.map((item) => (typeof item.file === 'string' ? item.file : '')).filter(Boolean)
+    ));
+    const taskId = payload.taskId || `ai-fe-compat-${payload.branch || 'branch'}-${Date.now()}`;
+
+    let targetManifestText = '';
+    if (typeof payload.baseRef === 'string' && payload.baseRef.trim()) {
+      try {
+        targetManifestText = await git.raw(['show', `${payload.baseRef.trim()}:package.json`]);
+      } catch {
+        // 读取不到基线 manifest 时仍继续，仅缺少这部分上下文
+      }
+    }
+
+    const prompt = buildFrontendCompatPrompt({
+      findings,
+      branch: payload.branch || '',
+      profile: payload.profile || null,
+      targetManifestText,
+      userPrompt: payload.userPrompt,
+    });
+    const send = createAiProgressSender({
+      event,
+      getWindow,
+      timestamp,
+      taskId,
+      logLabel: 'ai-fix-frontend-compat',
+    });
+
+    console.debug(`[${timestamp}] [ai-fix-frontend-compat] 工具=${payload.tool}, 问题 ${findings.length} 个, 涉及文件 ${files.length} 个, cwd=${cwd}`);
+    const result = await runAiResolve({
+      tool: payload.tool,
+      conflictFiles: files,
+      branch: payload.branch || '',
+      source: 'frontend-compat',
+      cwd,
+      taskId,
+      onProgress: send,
+      userPrompt: payload.userPrompt,
+      promptOverride: prompt,
+    });
+
+    if (!result.success) {
+      console.error(`[${timestamp}] [ai-fix-frontend-compat] 失败: ${result.error}`);
+      return {
+        success: false,
+        error: result.error,
+        cancelled: result.cancelled,
+        summary: result.summary,
+        taskId,
+      };
+    }
+
+    // 仅返回 AI 改动了哪些文件供界面/日志参考；不在这里提交
+    let changedFiles = [];
+    try {
+      const statusOut = await git.raw(['status', '--porcelain']);
+      changedFiles = String(statusOut || '')
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => line.replace(/^.{1,2}\s+/, '').replace(/^"|"$/g, ''));
+    } catch {
+      // 忽略
+    }
+
+    return {
+      success: true,
+      summary: result.summary,
+      fileNotes: splitSummaryByFile(result.summary, files),
+      changedFiles,
+      taskId,
+      cost: result.cost,
+      durationMs: result.durationMs,
     };
   });
 

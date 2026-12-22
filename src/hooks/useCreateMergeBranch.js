@@ -50,6 +50,9 @@ export const useCreateMergeBranch = ({
   setConflictModal,
   handleAutoMergeLanguageFiles,
   conflictResolveRef,
+  // 前端向下合并兼容检查：问题弹窗状态与等待用户处理的 resolver（与冲突处理交互一致）
+  setFrontendCompatModal,
+  frontendCompatResolveRef,
   findCommitByHash,
   commitList,
   loadCurrentBranch,
@@ -152,6 +155,8 @@ export const useCreateMergeBranch = ({
     // 本地仓库操作变量（仅在有本地目标分支时使用）
     let originalBranch = null;
     const createdBranches = [];
+    // 前端兼容检查未通过、用户取消合并时为 true：finally 里连带删除本次创建且尚未推送的本地合并分支
+    let cancelCleanup = false;
     // 第一阶段遴选完成、待推送并创建合并请求的分支
     const branchInfos = [];
     // 多分支时遴选冲突、先跳过、待统一处理的冲突分支
@@ -435,6 +440,9 @@ export const useCreateMergeBranch = ({
             }
           },
           conflictResolveRef,
+          setFrontendCompatModal,
+          frontendCompatResolveRef,
+          sourceRef: viewBranch || currentBranch,
           setConflictModal,
           setLoading,
           results,
@@ -472,7 +480,28 @@ export const useCreateMergeBranch = ({
           continue;
         }
 
-        if (loopResult.aborted) return;
+        if (loopResult.aborted) {
+          if (loopResult.compatAborted) cancelCleanup = true;
+          return;
+        }
+
+        if (loopResult.compatBlocked) {
+          // 前端向下合并兼容检查未通过：该合并分支不进入推送 / 创建 MR 阶段
+          const compatError = loopResult.compatError || '前端向下合并兼容检查未通过，已跳过推送';
+          results.push({
+            success: false,
+            targetBranch,
+            mergeBranch: actualBranchName,
+            error: compatError,
+          });
+          message.warning(`分支 ${targetBranch} ${compatError}`);
+          setMergeProgress(prev => ({
+            ...prev,
+            current: currentOp,
+            results: [...results],
+          }));
+          continue;
+        }
 
         setMergeProgress(prev => ({
           ...prev,
@@ -832,6 +861,9 @@ export const useCreateMergeBranch = ({
                 branchSucceeded = true;
               },
               conflictResolveRef,
+              setFrontendCompatModal,
+              frontendCompatResolveRef,
+              sourceRef: viewBranch || currentBranch,
               setConflictModal,
               setLoading,
               results,
@@ -844,7 +876,18 @@ export const useCreateMergeBranch = ({
               aiPrompt: settings?.aiConflictPrompt || '',
             });
 
-            if (loopResult.aborted) return { aborted: true, succeeded: false };
+            if (loopResult.aborted) {
+              return { aborted: true, succeeded: false, compatAborted: Boolean(loopResult.compatAborted) };
+            }
+
+            if (loopResult.compatBlocked) {
+              results.push({
+                success: false,
+                targetBranch,
+                mergeBranch: mergeBranchName,
+                error: loopResult.compatError || '前端向下合并兼容检查未通过',
+              });
+            }
 
             return {
               aborted: false,
@@ -908,7 +951,10 @@ export const useCreateMergeBranch = ({
               }));
 
               const branchResult = await processDeferredBranchManually(item);
-              if (branchResult.aborted) return;
+              if (branchResult.aborted) {
+                if (branchResult.compatAborted) cancelCleanup = true;
+                return;
+              }
 
               if (branchResult.succeeded) {
                 await finalizeHandledBranch(item);
@@ -1018,6 +1064,9 @@ export const useCreateMergeBranch = ({
                     }
                   },
                   conflictResolveRef,
+                  setFrontendCompatModal,
+                  frontendCompatResolveRef,
+                  sourceRef: viewBranch || currentBranch,
                   setConflictModal,
                   setLoading,
                   results,
@@ -1400,6 +1449,9 @@ export const useCreateMergeBranch = ({
                     retrySucceeded = true;
                   },
                   conflictResolveRef,
+                  setFrontendCompatModal,
+                  frontendCompatResolveRef,
+                  sourceRef: viewBranch || currentBranch,
                   setConflictModal,
                   setLoading,
                   results,
@@ -1412,11 +1464,21 @@ export const useCreateMergeBranch = ({
                   aiPrompt: settings?.aiConflictPrompt || '',
                 });
 
-                if (retryResult.aborted) return;
+                  if (retryResult.aborted) {
+                    if (retryResult.compatAborted) cancelCleanup = true;
+                    return;
+                  }
 
-                if (retrySucceeded) {
-                  await finalizeHandledBranch(item);
-                }
+                  if (retryResult.compatBlocked) {
+                    results.push({
+                      success: false,
+                      targetBranch: item.targetBranch,
+                      mergeBranch: item.mergeBranchName,
+                      error: retryResult.compatError || '前端向下合并兼容检查未通过',
+                    });
+                  } else if (retrySucceeded) {
+                    await finalizeHandledBranch(item);
+                  }
 
                 setMergeProgress(prev => ({
                   ...prev,
@@ -1464,6 +1526,8 @@ export const useCreateMergeBranch = ({
 
     } catch (error) {
       const errorTimestamp = new Date().toISOString();
+      // 前端兼容检查未通过、用户取消合并：finally 清理本次创建的本地合并分支（含尚未推送的）
+      if (error?.code === 'FRONTEND_COMPAT_CANCELLED') cancelCleanup = true;
       console.error(`[${errorTimestamp}] [handleCreateMergeBranch] 创建合并分支失败:`, error);
 
       // [P0-4] 中途异常不能让已完成分支的结果丢失：照常打开结果弹窗展示全部明细
@@ -1529,13 +1593,15 @@ export const useCreateMergeBranch = ({
               console.log(`[${cleanupTimestamp}] [handleCreateMergeBranch] 跳过本地分支 ${branchName}（当前分支或原始分支未知）`);
               continue;
             }
-            if (!succeededBranches.has(branchName)) {
+            // 正常情况下只删除「推送成功」的本地分支；若本次是前端兼容检查后取消合并，
+            // 则连同尚未推送的本地合并分支一起删除，避免取消后本地仓库残留已合并分支。
+            if (!succeededBranches.has(branchName) && !cancelCleanup) {
               console.log(`[${cleanupTimestamp}] [handleCreateMergeBranch] 分支 ${branchName} 未推送成功或未处理，保留本地分支供手工处理`);
               continue;
             }
             const result = await window.electronAPI.git.deleteLocalBranch(branchName, true);
             if (result.success) {
-              console.log(`[${cleanupTimestamp}] [handleCreateMergeBranch] 成功删除本地分支: ${branchName}`);
+              console.log(`[${cleanupTimestamp}] [handleCreateMergeBranch] 成功删除本地分支: ${branchName}${cancelCleanup ? '（取消合并回退）' : ''}`);
             } else {
               console.warn(`[${cleanupTimestamp}] [handleCreateMergeBranch] 删除本地分支 ${branchName} 失败:`, result.error);
             }

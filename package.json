@@ -8,6 +8,7 @@
     "start": "react-scripts start",
     "build": "react-scripts build",
     "test": "react-scripts test",
+    "test:frontend-check": "node --test tests/frontend-check.test.js",
     "eject": "react-scripts eject",
     "electron": "electron .",
     "electron-dev": "concurrently \"npm start\" \"wait-on --timeout 300000 http-get://127.0.0.1:3000/ && electron . --dev-server\"",

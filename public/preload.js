@@ -154,7 +154,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
     testConnectivity: (toolId) => ipcRenderer.invoke('ai-test-connectivity', toolId),
     resolveConflicts: (payload) => ipcRenderer.invoke('ai-resolve-conflicts', payload),
     cancelResolve: (taskId) => ipcRenderer.invoke('ai-cancel-resolve', taskId),
-    revertConflicts: (files, cwd) => ipcRenderer.invoke('ai-revert-conflicts', files, cwd)
+    revertConflicts: (files, cwd) => ipcRenderer.invoke('ai-revert-conflicts', files, cwd),
+    // 修复前端向下合并兼容检查发现的问题（不提交，由合并流程并入 HEAD 后重新检查）
+    fixFrontendCompat: (payload) => ipcRenderer.invoke('ai-fix-frontend-compat', payload)
+  },
+
+  // 前端代码向下合并兼容检查（V5.5 → V5 及以下；只读静态检查）
+  frontendCheck: {
+    run: (params) => ipcRenderer.invoke('frontend-check:run', params),
+    cancel: (taskId) => ipcRenderer.invoke('frontend-check:cancel', taskId),
+    // 修复后把工作区改动并入当前 HEAD（最后一次 cherry-pick 提交），使后续推送带上修复
+    commitFixes: (params) => ipcRenderer.invoke('frontend-check:commit-fixes', params)
   },
 
   // 系统操作
