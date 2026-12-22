@@ -1,6 +1,6 @@
 {
   "name": "LandrayGitTool",
-  "version": "2.1.0-beta",
+  "version": "2.0.3",
   "description": "Git合并辅助工具 - Electron+React版本",
   "main": "public/electron.js",
   "homepage": ".",
