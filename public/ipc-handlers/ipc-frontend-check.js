@@ -16,6 +16,7 @@ const crypto = require('crypto');
 const { simpleGit } = require('simple-git');
 const { worktreeRoot } = require('./ipc-worktree');
 const { formatTimestamp } = require('./utils');
+const { rawWithProxyFallback } = require('./git-proxy-fallback');
 const { evaluateFrontendTree, profileSummary } = require('./frontend-check/runner');
 const { analyzeProfile } = require('./frontend-check/profile');
 const { isSourceFile } = require('./frontend-check/imports');
@@ -234,7 +235,7 @@ async function runPrecheck({ mainGit, params, task }) {
 
   // 1. 只更新远程跟踪引用 / FETCH_HEAD，不 checkout、不 reset 本地分支
   try {
-    await mainGit.raw(['fetch', remote, branchName]);
+    await rawWithProxyFallback(mainGit, ['fetch', remote, branchName], 'frontend-check:fetch');
   } catch (error) {
     throw new Error(`拉取 ${remote}/${branchName} 失败：${error.message || error}`);
   }

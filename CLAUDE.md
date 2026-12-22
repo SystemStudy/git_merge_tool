@@ -122,7 +122,17 @@ Three-layer Electron app for Git branch merge operations with GitLab MR integrat
   当前查看分支：远程无更新则消息提示且不 fetch；有更新（或无法判断：无远程 / 探测失败 /
   8 秒超时）时执行 `git fetch <remote>` 并重载分支与提交；fetch 成功后提示本次拉取到的新提交数
   （对比当前查看分支的远程跟踪引用 fetch 前后）与更新的远程引用数；探测与同步期间不弹加载窗，
-  只在刷新按钮上显示 loading
+  只在刷新按钮上显示 loading。**注意：`git fetch` 只更新 `refs/remotes/<remote>/<branch>`，
+  不会前进本地分支**；因此刷新后（以及远程无更新但列表还在看本地分支时）提交列表、分页加载、
+  全量搜索与重新聚焦后的 bootstrap 都按远程跟踪引用读取（`commitListSourceRef` + bootstrap 的
+  `ref` 参数），否则 fetch 到的新提交不会出现在列表里。刷新不修改本地分支/工作区；切换查看分支、
+  合并提交（改写本地历史）后数据源重置回本地分支
+- Git 网络命令的「本机代理」兜底（`public/ipc-handlers/git-proxy-fallback.js`）：开发者本机 Git
+  全局配置的 `http.proxy`/`https.proxy`（如本地代理工具）可能拦截内网 GitLab（返回 404，git 报
+  `repository '...' not found`），而绕过代理直连正常。网络类 git 命令（ls-remote、fetch、push、
+  pull、force-sync、worktree push-ref、前端检查预检 fetch、远程仓库连接测试等）首次按原配置执行，
+  失败且检测到存在代理配置时自动附带 `-c http.proxy= -c https.proxy=` 直连重试一次，仍失败才抛首次错误；
+  `createGitInstance` 的 `allowConfig` 已放行这两个配置键。没有代理配置时不重试
 
 ### Key Dependencies
 - 主进程运行时依赖（保留在 `dependencies`，会随安装包分发）：`simple-git` (Git)、`electron-store` (config)、

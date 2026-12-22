@@ -18,6 +18,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { formatTimestamp } = require('./utils');
+const { withProxyFallback } = require('./git-proxy-fallback');
 
 /** worktree 根目录（系统临时目录下，集中管理便于兜底清理） */
 function worktreeRoot() {
@@ -191,7 +192,15 @@ module.exports = function registerWorktreeHandlers(ipcMain, { getGit, getProject
 
     try {
       console.debug(`[${timestamp}] [git-push-ref] 推送 ${sha.slice(0, 8)} 到 ${remoteName}/${remoteBranch}`);
-      await getGit().push([remoteName, refspec, '--porcelain']);
+      // 本机 Git 代理可能拦截内网 GitLab（表现为 repository not found）；失败时自动绕过代理重试一次
+      await withProxyFallback(
+        getGit(),
+        async (prefix) => {
+          if (prefix.length === 0) return getGit().push([remoteName, refspec, '--porcelain']);
+          return getGit().raw([...prefix, 'push', remoteName, refspec, '--porcelain']);
+        },
+        'git-push-ref'
+      );
       return { success: true, remote: remoteName, remoteBranch, sha };
     } catch (error) {
       console.error(`[${timestamp}] [git-push-ref] 推送失败: ${error.message}`);

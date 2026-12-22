@@ -1,5 +1,6 @@
 const { simpleGit } = require('simple-git');
 const { formatTimestamp } = require('./utils');
+const { rawWithProxyFallback } = require('./git-proxy-fallback');
 
 module.exports = function registerRemoteRepoHandlers(ipcMain, { getGit }) {
   // 获取当前项目的远程仓库列表（通过原生 git remote 读取，过滤默认 origin）
@@ -86,7 +87,11 @@ module.exports = function registerRemoteRepoHandlers(ipcMain, { getGit }) {
     const timestamp = formatTimestamp();
     console.debug(`[${timestamp}] [remote-repos:test-connection] 测试连接: ${url}`);
     try {
-      const result = await simpleGit().raw(['ls-remote', '--heads', url]);
+      const result = await rawWithProxyFallback(
+        simpleGit({ allowConfig: ['http.proxy', 'https.proxy'] }),
+        ['ls-remote', '--heads', url],
+        'remote-repos:test-connection'
+      );
       const branchCount = result.trim().split('\n').filter(Boolean).length;
       console.debug(`[${timestamp}] [remote-repos:test-connection] 连接成功，远程分支数: ${branchCount}`);
       return { success: true, branchCount };
