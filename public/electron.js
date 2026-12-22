@@ -444,6 +444,9 @@ async function cleanupOrphanWorktrees() {
 function createGitInstance(projectPath) {
   return simpleGit(projectPath, {
     config: [],
+    // 代理兜底重试会在网络类 git 命令上临时传入 `-c http.proxy= -c https.proxy=`（绕过本机代理直连），
+    // 显式放行这两个配置键，避免 simple-git 把它们当作未列入白名单的配置而告警
+    allowConfig: ['http.proxy', 'https.proxy'],
     timeout: {
       block: 60000,
     },

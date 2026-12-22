@@ -50,6 +50,15 @@ const pickTargetRemote = (list, current) => {
   return names[0] || '';
 };
 
+// 把 ls-remote 探测 / fetch 返回的远程分支引用（如 origin/feature-x）转成完整的远程跟踪引用
+// refs/remotes/origin/feature-x；已经是完整引用则原样返回；空值返回空串。
+const toRemoteTrackingRef = (remoteRef) => {
+  if (!remoteRef || typeof remoteRef !== 'string') return '';
+  const trimmed = remoteRef.trim();
+  if (!trimmed) return '';
+  return trimmed.startsWith('refs/') ? trimmed : `refs/remotes/${trimmed}`;
+};
+
 const MainWorkspace = ({
   project,
   refreshToken,
@@ -97,6 +106,16 @@ const MainWorkspace = ({
   const isRefreshingRef = useRef(false);
   const searchDebouncerRef = useRef(null);
   const loadedViewBranchRef = useRef(null); // 记录已加载 commits 的分支；相同则跳过 viewBranch useEffect 重复加载，避免进入项目（StrictMode 双挂载）时刷新弹窗闪现
+  // 提交列表当前的数据来源引用：默认与查看分支同名（本地分支）。
+  // 点击「刷新远程提交记录」后会切换为该分支的远程跟踪引用（refs/remotes/<remote>/<branch>）：
+  // git fetch 只更新远程跟踪引用、不会前进本地分支，若不切换数据源，fetch 到的新提交永远不会出现在列表里。
+  // 切换查看分支、或本地历史被改写（合并提交）后重置回本地分支。
+  const commitListSourceRef = useRef({ branch: '', ref: '' });
+  // 取某个查看分支当前应读取的 git 引用：命中了远程数据源则用远程跟踪引用，否则仍读同名本地分支
+  const getCommitSourceRef = useCallback((branch) => {
+    const source = commitListSourceRef.current;
+    return source.branch && source.branch === branch && source.ref ? source.ref : branch;
+  }, []);
   // 清空全量提交缓存并作废在途请求（分支切换 / 刷新 / 提交历史变更时调用）
   const clearAllCommitsCache = useCallback(() => {
     allCommitsCacheRef.current = { branch: '', commits: null };
@@ -657,6 +676,8 @@ const MainWorkspace = ({
       }
       console.log(`[${timestamp}] [useEffect commits] 条件满足，开始加载提交记录`);
       loadedViewBranchRef.current = viewBranch;
+      // 切换了查看分支：数据源回到该分支默认的本地分支（之前刷新远程带来的远程跟踪引用不再沿用）
+      commitListSourceRef.current = { branch: '', ref: '' };
       setSelectedCommits([]);
       loadCommits(viewBranch, true);
       // 查看分支已切换：旧分支的全量提交缓存不再可用
@@ -905,9 +926,12 @@ const MainWorkspace = ({
     try {
       console.log(`[${timestamp}] [loadCommits] 调用 API 获取提交记录...`);
       const skipValue = isInitial ? 0 : skipCount;
-      console.log(`[${timestamp}] [loadCommits] API调用参数: branch="${branch}", limit=50, skip=${skipValue}`);
+      // 数据源引用：刷新过远程提交记录后为远程跟踪引用（refs/remotes/<remote>/<branch>），
+      // 否则仍为传入的本地分支名。分页加载 / 操作后重载都走这里，保持一致。
+      const sourceRef = getCommitSourceRef(branch);
+      console.log(`[${timestamp}] [loadCommits] API调用参数: branch="${branch}", ref="${sourceRef}", limit=50, skip=${skipValue}`);
       
-      const newCommits = await window.electronAPI.git.getCommits(branch, 50, skipValue);
+      const newCommits = await window.electronAPI.git.getCommits(sourceRef, 50, skipValue);
       
       console.log(`[${timestamp}] [loadCommits] API返回数据:`);
       console.log(`[${timestamp}] [loadCommits] - 新提交数量: ${newCommits?.length || 0}`);
@@ -1116,6 +1140,8 @@ const MainWorkspace = ({
       setShowMyCommits(false);
       setAllCommits([]);
       clearAllCommitsCache();
+      // 本地历史已改写（压缩提交）：列表数据源回到本地分支，不再读刷新远程时的旧远程跟踪引用
+      commitListSourceRef.current = { branch: '', ref: '' };
       await loadCurrentBranch();
       await loadCommits(targetBranch, true, false);
 
@@ -1214,7 +1240,8 @@ const MainWorkspace = ({
       allCommitsRequestIdRef.current = requestId;
       setSearchLoading(true);
       try {
-        const all = await window.electronAPI.git.getAllCommits(branch);
+        // 搜索的全量数据源与分页列表保持一致（刷新远程提交记录后为远程跟踪引用）
+        const all = await window.electronAPI.git.getAllCommits(getCommitSourceRef(branch));
         // 请求序号或查看分支已变化：本次结果已过期，丢弃
         if (allCommitsRequestIdRef.current !== requestId) return;
         if (viewBranchRef.current !== branch) return;
@@ -1232,7 +1259,7 @@ const MainWorkspace = ({
       }
     }, 600);
     return () => clearTimeout(searchDebouncerRef.current);
-  }, [searchText, viewBranch]);
+  }, [searchText, viewBranch, getCommitSourceRef]);
 
   // 重新进入已打开页签（App 递增 refreshToken）、或从其他软件切回本应用时，
   // 重读仓库最新状态：当前分支 + 当前正在查看的分支的最新本地提交。
@@ -1249,10 +1276,15 @@ const MainWorkspace = ({
     isRefreshingRef.current = true;
     try {
       const viewedBranch = viewBranchRef.current;
+      // 之前点过「刷新远程提交记录」时列表数据源是远程跟踪引用：重新聚焦后的刷新也要继续读它，
+      // 否则会退回本地分支记录，看起来像刷新远程没生效。
+      const viewedSourceRef = viewedBranch ? getCommitSourceRef(viewedBranch) : '';
       const data = await window.electronAPI.git.bootstrap({
         includeBranches: branchesRef.current.length > 0,
         // 正在查看其它分支时，让主进程直接返回该分支的提交，避免视图被切回当前分支
         branch: viewedBranch || undefined,
+        // 数据源与查看分支不同（远程跟踪引用）时显式指定，主进程按该引用读取提交
+        ref: viewedSourceRef && viewedSourceRef !== viewedBranch ? viewedSourceRef : undefined,
       });
       if (!data) return;
 
@@ -1322,9 +1354,13 @@ const MainWorkspace = ({
   }, [refreshToken]);
 
   // 刷新远程提交记录：点击时先用 ls-remote 探测当前查看分支的远程是否有更新。
-  // - 无更新：弹窗提示，不执行 fetch，也不改动当前列表/搜索状态；
+  // - 无更新：不执行 fetch，仅提示；若列表还没在看远程跟踪引用，直接切到该引用重新读取（无需联网下载）；
   // - 有更新（或无法判断）：fetch 当前分支所属 remote，再重载分支列表与提交；
+  // - 关键：git fetch 只更新 refs/remotes/<remote>/<branch>，不会前进本地分支。
+  //   刷新后提交列表必须按远程跟踪引用读取，否则 fetch 到的新提交不会出现在列表里
+  //   （此前列表固定读本地分支，这是「点击刷新没有更新远程提交记录」的根因）。
   // - 探测与刷新期间只让刷新按钮显示 loading，不再弹出全屏加载窗。
+  // - 不修改本地分支/工作区，仅更新远程跟踪引用并切换列表数据源。
   const handleRefreshRemote = async () => {
     if (isRefreshingRef.current) return;
     isRefreshingRef.current = true;
@@ -1332,15 +1368,33 @@ const MainWorkspace = ({
     setRemoteRefreshing(true);
     try {
       const branch = viewBranchRef.current;
+      if (!branch) {
+        message.warning('当前无分支，无法刷新远程提交记录');
+        return;
+      }
       const probe = await probeRemoteUpdate(branch);
 
-      // 远程确实没有新提交：只提示，不 fetch、不改动列表
+      // 远程确实没有新提交：不 fetch。但如果列表还在看本地分支（或旧的远程引用），
+      // 直接切到已同步的远程跟踪引用重新读取，保证展示的是远程最新提交记录。
       if (probe?.checked && !probe.hasUpdate) {
+        const remoteRef = probe.remoteExists ? toRemoteTrackingRef(probe.remoteRef) : '';
+        const currentSource = commitListSourceRef.current;
+        const isShowingSameSource = currentSource.branch === branch && currentSource.ref === remoteRef;
+        if (remoteRef && !isShowingSameSource && viewBranchRef.current === branch) {
+          commitListSourceRef.current = { branch, ref: remoteRef };
+          setSelectedCommits([]);
+          setSearchText('');
+          setShowMyCommits(false);
+          setAllCommits([]);
+          clearAllCommitsCache();
+          await loadCommits(branch, true, false);
+        }
         message.info('当前远程仓库无更新');
         return;
       }
 
-      // 确认远程有更新（或无法判断）：清空搜索/过滤与全量缓存，开始同步
+      // 确认远程有更新（或无法判断）：清空搜索/过滤/选中与全量缓存，开始同步
+      setSelectedCommits([]);
       setSearchText('');
       setShowMyCommits(false);
       setAllCommits([]);
@@ -1348,12 +1402,21 @@ const MainWorkspace = ({
 
       const remoteName = probe?.checked && probe.remote ? probe.remote : undefined;
       let fetchResult = null;
+      let fetchError = '';
       try {
         // 传入当前查看分支，主进程会统计本次拉取给该分支带来的新提交数
         fetchResult = await window.electronAPI.git.fetch(remoteName, branch);
+        if (fetchResult?.success === false) {
+          fetchError = fetchResult.error || 'fetch 返回失败';
+        }
       } catch (e) {
-        console.warn('[handleRefreshRemote] fetch 失败:', e.message);
-        message.warning('远程同步失败: ' + e.message);
+        fetchError = e?.message || String(e);
+        console.warn('[handleRefreshRemote] fetch 失败:', fetchError);
+      }
+
+      if (fetchError) {
+        message.warning('远程同步失败: ' + fetchError);
+        return;
       }
 
       // 告知用户本次成功拉取的数据量（fetch 失败时已有 warning，不再提示成功）
@@ -1371,6 +1434,23 @@ const MainWorkspace = ({
           message.success(`已同步 ${updatedRefs} 个远程引用（当前分支无新提交）`);
         } else {
           message.info('远程仓库已同步');
+        }
+      }
+
+      // 切换提交列表的数据源到远程跟踪引用，让本次 fetch 到的新提交出现在列表里。
+      // - 探测成功且远程分支存在：使用该分支的 refs/remotes/<remote>/<branch>；
+      // - 探测成功但远程分支已删除：回到本地分支，不把列表设为一个已不存在的远程引用；
+      // - 探测失败/无法判断：使用主进程 fetch 后解析到的远程跟踪引用；解析不到则保持/回到本地分支。
+      if (viewBranchRef.current === branch) {
+        let nextRemoteRef = '';
+        if (probe?.checked) {
+          nextRemoteRef = probe.remoteExists ? toRemoteTrackingRef(probe.remoteRef) : '';
+        } else {
+          nextRemoteRef = toRemoteTrackingRef(fetchResult?.remoteRef || '');
+        }
+        commitListSourceRef.current = nextRemoteRef ? { branch, ref: nextRemoteRef } : { branch: '', ref: '' };
+        if (probe?.checked && probe.remoteExists === false) {
+          message.info(`远程分支 ${probe.remote}/${probe.remoteBranch} 不存在，已显示本地提交记录`);
         }
       }
 

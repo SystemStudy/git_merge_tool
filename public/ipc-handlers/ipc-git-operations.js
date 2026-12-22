@@ -2,6 +2,13 @@
  * Git 操作相关 IPC handlers
  */
 const { formatTimestamp } = require('./utils');
+const {
+  PROXY_BYPASS_ARGS,
+  withProxyFallback,
+  rawWithProxyFallback,
+  snapshotRemoteRefs,
+  diffRemoteRefs,
+} = require('./git-proxy-fallback');
 
 /**
  * 读取本地分支配置的 upstream（远程仓库名 + 远程分支名）。
@@ -376,7 +383,7 @@ module.exports = function registerGitHandlers(
     // 1) 实时查询远程分支（ls-remote 只读 ref 广告，不下载对象、不改引用）
     let remoteError = '';
     try {
-      const output = await git.raw(['ls-remote', '--heads', remote]);
+      const output = await rawWithProxyFallback(git, ['ls-remote', '--heads', remote], 'git-get-remote-branches');
       const branches = normalize(
         output
           .split('\n')
@@ -468,13 +475,17 @@ module.exports = function registerGitHandlers(
    * options.includeBranches=false 时不取分支列表（首屏用不到，按需懒加载）。
    * options.branch 指定要读取提交的分支：用户手动切换过查看分支时传入，
    * 保证刷新后仍停留在该分支（仓库真实当前分支始终通过 currentBranch 返回）。
+   * options.ref 指定读取提交时实际使用的 git 引用（如 refs/remotes/origin/xxx）：
+   * 「刷新远程提交记录」后列表数据源是远程跟踪引用时传入，保证重新聚焦/切回项目
+   * 重新读取的仍是远程最新记录，而不是回退到本地分支。
    */
   ipcMain.handle('git-bootstrap', async (event, options = {}) => {
     const timestamp = formatTimestamp();
     const includeBranches = Boolean(options?.includeBranches);
     const requestedBranch = typeof options?.branch === 'string' ? options.branch.trim() : '';
+    const requestedRef = typeof options?.ref === 'string' ? options.ref.trim() : '';
     console.debug(
-      `[${timestamp}] [git-bootstrap] 开始加载数据, includeBranches=${includeBranches}, branch=${requestedBranch || '(当前分支)'}`
+      `[${timestamp}] [git-bootstrap] 开始加载数据, includeBranches=${includeBranches}, branch=${requestedBranch || '(当前分支)'}, ref=${requestedRef || '(同 branch)'}`
     );
 
     if (!getGit()) {
@@ -502,7 +513,7 @@ module.exports = function registerGitHandlers(
       let commitsError = '';
       if (commitsBranch) {
         try {
-          commits = await readCommits(git, commitsBranch, 50, 0);
+          commits = await readCommits(git, requestedRef || commitsBranch, 50, 0);
         } catch (error) {
           commitsError = error.message;
           console.error(`[${timestamp}] [git-bootstrap] 读取提交失败: ${error.message}`);
@@ -510,7 +521,7 @@ module.exports = function registerGitHandlers(
       }
 
       console.debug(
-        `[${timestamp}] [git-bootstrap] 完成，用时 ${Date.now() - startedAt}ms，分支=${commitsBranch || '-'}，提交 ${commits.length} 条`
+        `[${timestamp}] [git-bootstrap] 完成，用时 ${Date.now() - startedAt}ms，分支=${commitsBranch || '-'}，引用=${requestedRef || commitsBranch || '-'}，提交 ${commits.length} 条`
       );
 
       return {
@@ -518,6 +529,7 @@ module.exports = function registerGitHandlers(
         settings: typeof getSettings === 'function' ? getSettings() : {},
         currentBranch: branch,
         commitsBranch,
+        commitsRef: requestedRef || commitsBranch,
         branches: branchInfo ? branchInfo.branches : null,
         user,
         commits,
@@ -594,12 +606,20 @@ module.exports = function registerGitHandlers(
     const remoteName = typeof remote === 'string' ? remote.trim() : '';
     const targetBranch = typeof branch === 'string' ? branch.trim() : '';
 
+    // fetch 前快照远程引用：若首次 fetch 被本机代理拦截而走绕过代理的 raw fetch，
+    // 用前后快照统计更新的引用（simple-git 的 FetchResult.updated 只覆盖常规 fetch 路径）
+    const remoteRefsBefore = await snapshotRemoteRefs(git);
+
     // fetch 前记录目标分支的远程跟踪引用（没有则说明是首次同步）
     let trackingRef = '';
     let trackingBefore = '';
+    let resolvedRemote = '';
+    let resolvedRemoteBranch = '';
     if (targetBranch) {
       const remoteInfo = await resolveBranchRemoteRef(git, targetBranch);
       if (remoteInfo.remote && remoteInfo.remoteBranch) {
+        resolvedRemote = remoteInfo.remote;
+        resolvedRemoteBranch = remoteInfo.remoteBranch;
         trackingRef = `refs/remotes/${remoteInfo.remote}/${remoteInfo.remoteBranch}`;
         try {
           trackingBefore = (await git.raw(['rev-parse', '--verify', '--quiet', trackingRef])).trim();
@@ -609,7 +629,17 @@ module.exports = function registerGitHandlers(
       }
     }
 
-    const fetchResult = await git.fetch(remoteName || undefined);
+    // 本机 Git 代理可能拦截内网 GitLab（表现为 repository not found）；失败时自动绕过代理重试一次
+    const fetchResult = await withProxyFallback(
+      git,
+      async (prefix) => {
+        if (prefix.length === 0) return git.fetch(remoteName || undefined);
+        await git.raw([...prefix, 'fetch', ...(remoteName ? [remoteName] : [])]);
+        const remoteRefsAfter = await snapshotRemoteRefs(git);
+        return { updated: diffRemoteRefs(remoteRefsBefore, remoteRefsAfter) };
+      },
+      'git-fetch'
+    );
 
     // fetch 后读取跟踪引用的新值，计算目标分支新增提交数
     let trackingAfter = '';
@@ -640,7 +670,11 @@ module.exports = function registerGitHandlers(
     const updated = Array.isArray(fetchResult?.updated) ? fetchResult.updated : [];
     return {
       success: true,
-      remote: remoteName,
+      remote: resolvedRemote || remoteName,
+      remoteBranch: resolvedRemoteBranch || targetBranch,
+      // 远程跟踪引用（refs/remotes/<remote>/<branch>）：fetch 只更新它、不前进本地分支。
+      // 界面刷新远程提交记录后按它读取提交，才能看到本次 fetch 到的新提交。
+      remoteRef: trackingRef,
       branch: targetBranch,
       updatedRefs: updated.length,
       newCommits,
@@ -707,7 +741,7 @@ module.exports = function registerGitHandlers(
     // 只查询目标分支，只做 ref 广告，不下载对象
     let remoteSha = '';
     try {
-      const output = await git.raw(['ls-remote', '--heads', remote, remoteBranch]);
+      const output = await rawWithProxyFallback(git, ['ls-remote', '--heads', remote, remoteBranch], 'git-check-remote-update');
       const line = output.split('\n').map((s) => s.trim()).filter(Boolean)[0] || '';
       remoteSha = line.split(/\s+/)[0] || '';
     } catch (error) {
@@ -1046,7 +1080,7 @@ module.exports = function registerGitHandlers(
       : `refs/heads/${targetBranch}:refs/heads/${remoteBranch}`;
 
     try {
-      await git.raw(['push', '--force-with-lease', remote, refspec]);
+      await rawWithProxyFallback(git, ['push', '--force-with-lease', remote, refspec], 'git-force-push-branch');
       console.debug(`[${timestamp}] [git-force-push-branch] 强制推送成功: ${remote}/${remoteBranch}（分支 ${targetBranch}）`);
       return { success: true, branch: targetBranch, remote, remoteBranch, remoteRef };
     } catch (error) {
@@ -1069,7 +1103,7 @@ module.exports = function registerGitHandlers(
     // "couldn't find remote ref <branch>" 这类晦涩错误
     let remoteExists = true;
     try {
-      const remote = await getGit().raw(['ls-remote', '--heads', 'origin', branch]);
+      const remote = await rawWithProxyFallback(getGit(), ['ls-remote', '--heads', 'origin', branch], 'git-pull');
       if (!remote || !remote.trim()) {
         remoteExists = false;
       }
@@ -1083,7 +1117,14 @@ module.exports = function registerGitHandlers(
 
     const git = getGit();
     try {
-      await git.pull('origin', branch);
+      await withProxyFallback(
+        git,
+        async (prefix) => {
+          if (prefix.length === 0) return git.pull('origin', branch);
+          return git.raw([...prefix, 'pull', 'origin', branch]);
+        },
+        'git-pull'
+      );
       return { status: 'success' };
     } catch (error) {
       const msg = error.message || '';
@@ -1139,7 +1180,7 @@ module.exports = function registerGitHandlers(
 
     // 拉取远程分支引用
     try {
-      await git.raw(['fetch', remoteName, remoteBranch]);
+      await rawWithProxyFallback(git, ['fetch', remoteName, remoteBranch], 'git-force-sync-branch');
     } catch (e) {
       console.error(`[git-force-sync-branch] 从 ${remoteName} 拉取分支 ${remoteBranch} 失败: ${e.message}`);
       return {
@@ -1249,7 +1290,14 @@ module.exports = function registerGitHandlers(
         console.debug(`[git-push] 第 ${attempt} 次尝试推送分支 ${branch} 到 ${remoteName}/${targetBranch}`);
         
         // 使用 push 的数组参数形式，添加 --porcelain 获取标准化输出
-        await getGit().push([remoteName, refspec, '--porcelain']);
+        await withProxyFallback(
+          getGit(),
+          async (prefix) => {
+            if (prefix.length === 0) return getGit().push([remoteName, refspec, '--porcelain']);
+            return getGit().raw([...prefix, 'push', remoteName, refspec, '--porcelain']);
+          },
+          'git-push'
+        );
         
         console.debug(`[git-push] 推送成功: ${remoteName}/${targetBranch}`);
         return { success: true, remote: remoteName, remoteBranch: targetBranch };
@@ -1325,7 +1373,7 @@ module.exports = function registerGitHandlers(
     try {
       const git = getGit();
       const targetRemote = remote || 'origin';
-      const result = await git.raw(['ls-remote', '--heads', targetRemote]);
+      const result = await rawWithProxyFallback(git, ['ls-remote', '--heads', targetRemote], 'git-check-branch-name-conflict');
       const remoteBranches = result
         .trim()
         .split('\n')
@@ -1385,12 +1433,12 @@ module.exports = function registerGitHandlers(
     try {
       const git = getGit();
       // 预检远程分支是否存在
-      const remote = await git.raw(['ls-remote', '--heads', targetRemote, branchName]);
+      const remote = await rawWithProxyFallback(git, ['ls-remote', '--heads', targetRemote, branchName], 'git-fetch-branch');
       if (!remote || !remote.trim()) {
         console.debug(`[git-fetch-branch] 远程分支不存在: ${targetRemote}/${branchName}，跳过拉取`);
         return { success: true, remoteExists: false };
       }
-      await git.raw(['fetch', targetRemote, branchName]);
+      await rawWithProxyFallback(git, ['fetch', targetRemote, branchName], 'git-fetch-branch');
       return { success: true, remoteExists: true };
     } catch (error) {
       console.error(`[git-fetch-branch] 拉取远程分支 ${branchName} 失败: ${error.message}`);
@@ -1420,7 +1468,14 @@ module.exports = function registerGitHandlers(
   ipcMain.handle('git-delete-remote-branch', async (event, branchName, remote = 'origin') => {
     if (!getGit()) throw new Error('未打开项目');
     try {
-      await getGit().push([remote || 'origin', '--delete', branchName]);
+      await withProxyFallback(
+        getGit(),
+        async (prefix) => {
+          if (prefix.length === 0) return getGit().push([remote || 'origin', '--delete', branchName]);
+          return getGit().raw([...prefix, 'push', remote || 'origin', '--delete', branchName]);
+        },
+        'git-delete-remote-branch'
+      );
       return { success: true };
     } catch (error) {
       console.error(`[git-delete-remote-branch] 删除远程分支 ${branchName} 失败:`, error.message);
